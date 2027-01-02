@@ -402,6 +402,36 @@ export function registerWebPlatformAuditHardeningTests() {
         containerRuntime: 'runsc',
         readyTimeoutMs: 2_000,
       })
+      // Legacy 2.3.0 Docker container without dsmatrix.tenant_id must remain readable via status().
+      containers.set('dsmatrix-workspace-legacy-ok', {
+        id: 'cid_legacy_ok',
+        name: 'dsmatrix-workspace-legacy-ok',
+        labels: {
+          'dsmatrix.managed': '1',
+          'dsmatrix.workspace_id': 'ws-legacy-ok',
+        },
+        running: true,
+        hostPort: 49001,
+      })
+      const legacyDockerStatus = await dockerDriver.status('ws-legacy-ok')
+      assert.equal(legacyDockerStatus?.status, 'running', 'legacy 2.3.0 Docker container without tenant label must remain visible')
+      assert.equal(new URL(legacyDockerStatus?.internalEndpoint ?? '').port, '49001')
+
+      // Legacy 2.3.0 K8s Pod without dsmatrix.app/tenant-id annotation must remain readable via status().
+      k8sPods.set('dsmatrix-workspace-legacy-k8s', {
+        metadata: {
+          name: 'dsmatrix-workspace-legacy-k8s',
+          labels: {
+            'app.kubernetes.io/managed-by': 'dsmatrix-orchestrator',
+            'dsmatrix.app/workspace-id': 'ws-legacy-k8s',
+          },
+        },
+        status: { phase: 'Running', podIP: '10.244.0.88' },
+      })
+      const legacyK8sStatus = await k8sDriver.status('ws-legacy-k8s')
+      assert.equal(legacyK8sStatus?.status, 'running', 'legacy 2.3.0 K8s Pod without tenant annotation must remain visible')
+      assert.equal(legacyK8sStatus?.internalEndpoint, 'http://10.244.0.88:3080')
+
       k8sPods.set('dsmatrix-workspace-k8s-a', {
         metadata: {
           name: 'dsmatrix-workspace-k8s-a',
@@ -456,11 +486,16 @@ export function registerWebPlatformAuditHardeningTests() {
     const capturedHttpHeaders = []
     const capturedUpgradeHeaders = []
     const orchStopCalls = []
+    let onOrchStop
 
     const upstreamAppStub = createServer((req, res) => {
       req.resume()
       capturedHttpHeaders.push({ ...req.headers })
-      res.writeHead(200, { 'content-type': 'application/json' })
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        connection: 'close, X-Upstream-Hop',
+        'x-upstream-hop': 'must-be-stripped',
+      })
       res.end(JSON.stringify({ ok: true }))
     })
     upstreamAppStub.on('upgrade', (req, socket) => {
@@ -483,6 +518,13 @@ export function registerWebPlatformAuditHardeningTests() {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (req.method === 'POST' && url.pathname.endsWith('/stop')) {
         orchStopCalls.push(url.pathname)
+        if (onOrchStop !== undefined) {
+          Promise.resolve(onOrchStop(url.pathname)).finally(() => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ status: 'stopped' }))
+          })
+          return
+        }
       }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ status: 'stopped' }))
@@ -560,8 +602,8 @@ export function registerWebPlatformAuditHardeningTests() {
         lastActiveAt: now,
       }, now)
 
-      // 1. HTTP proxy strips Connection-nominated hop headers and VNC ticket header (use node:http so Connection header is sent verbatim).
-      const httpStatus = await new Promise((resolveStatus, rejectStatus) => {
+      // 1. HTTP proxy strips Connection-nominated hop headers (both request and response) and VNC ticket header.
+      const httpCheck = await new Promise((resolveRes, rejectRes) => {
         const req = httpRequest({
           hostname: '127.0.0.1',
           port,
@@ -576,12 +618,14 @@ export function registerWebPlatformAuditHardeningTests() {
           },
         }, (res) => {
           res.resume()
-          res.once('end', () => resolveStatus(res.statusCode))
+          res.once('end', () => resolveRes({ status: res.statusCode, headers: res.headers }))
         })
-        req.once('error', rejectStatus)
+        req.once('error', rejectRes)
         req.end()
       })
-      assert.equal(httpStatus, 200)
+      assert.equal(httpCheck.status, 200)
+      assert.equal(httpCheck.headers['x-upstream-hop'], undefined, 'upstream Connection-nominated response header must be stripped')
+      assert.match(String(httpCheck.headers['content-type'] ?? ''), /application\/json/u)
       const lastHttpHdrs = capturedHttpHeaders.at(-1)
       assert.equal(lastHttpHdrs['x-hop-secret'], undefined, 'Connection-nominated hop header must be stripped')
       assert.equal(lastHttpHdrs['x-dsmatrix-vnc-ticket'], undefined, 'VNC ticket header must be stripped on app HTTP proxy')
@@ -612,16 +656,19 @@ export function registerWebPlatformAuditHardeningTests() {
       ].join('\r\n'))
       assert.match(noKeyHead, /^HTTP\/1\.1 400 /u, 'WebSocket upgrade missing Sec-WebSocket-Key must be rejected with 400')
 
-      // 3. Valid App WS upgrade strips Content-Length, Connection-nominated headers, VNC ticket, and normalizes Upgrade/Connection.
+      // 3. Valid App WS upgrade strips Content-Length, Connection-nominated custom headers, and VNC ticket,
+      //    while preserving Upgrade, Connection: Upgrade, and end-to-end sec-websocket-* headers.
+      const wsTestKey = randomBytes(16).toString('base64')
       const cleanWsHead = await rawHttpExchange('127.0.0.1', port, [
         `GET /app/${ws.id}/ws HTTP/1.1`,
         `Host: 127.0.0.1:${String(port)}`,
         'Upgrade: websocket',
-        'Connection: Upgrade, X-Smuggle',
+        'Connection: keep-alive, Upgrade, X-Smuggle, sec-websocket-key, sec-websocket-protocol',
         'X-Smuggle: hidden',
         'Content-Length: 10',
         'X-Dsmatrix-Vnc-Ticket: forged',
-        `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+        `Sec-WebSocket-Key: ${wsTestKey}`,
+        'Sec-WebSocket-Protocol: chat.v1',
         'Sec-WebSocket-Version: 13',
         `Cookie: ${memberCookie}`,
         '',
@@ -634,6 +681,8 @@ export function registerWebPlatformAuditHardeningTests() {
       assert.equal(upHdrs['x-dsmatrix-vnc-ticket'], undefined, 'VNC ticket header must be stripped from app WS upgrade')
       assert.equal(upHdrs['upgrade'], 'websocket')
       assert.equal(upHdrs['connection'], 'Upgrade')
+      assert.equal(upHdrs['sec-websocket-key'], wsTestKey, 'Connection header must never strip Sec-WebSocket-Key')
+      assert.equal(upHdrs['sec-websocket-protocol'], 'chat.v1', 'Connection header must never strip Sec-WebSocket-Protocol')
 
       // 4. Active noVNC WebSocket is forcibly torn down when user role becomes auditor or approval ends/expires.
       const apr = await app.approvalStore.createApproval(member.id, {
@@ -769,6 +818,29 @@ export function registerWebPlatformAuditHardeningTests() {
       assert.equal(updatedWs?.pending_workspace_kind, null, 'POST /admin/api/workspaces must clear pending escalation')
       assert.equal(updatedWs?.status, 'sleeping')
       assert.ok(orchStopCalls.length >= 1, 'POST /admin/api/workspaces tier switch must sleep running workspace inside lock')
+
+      // 6. Fallback update inside sleepWorkspaceWithinLock must not clobber a concurrent 'starting' escalation row.
+      await app.webWorkspaceStore.updateWorkspace(ws.id, { status: 'running', pendingWorkspaceKind: null })
+      onOrchStop = async () => {
+        await app.webWorkspaceStore.updateWorkspace(ws.id, { status: 'starting', pendingWorkspaceKind: 'virtual_desktop' })
+      }
+      const raceWs = await app.webWorkspaceStore.getWorkspace(ws.id)
+      const raceResult = await app.webProxy.sleepWorkspace(raceWs, { requireNoPendingEscalation: true })
+      onOrchStop = undefined
+      assert.equal(raceResult, undefined)
+      const afterRace = await app.webWorkspaceStore.getWorkspace(ws.id)
+      assert.equal(afterRace?.status, 'starting', 'idle sleep fallback must preserve concurrent starting status')
+      assert.equal(afterRace?.pending_workspace_kind, 'virtual_desktop')
+
+      // 7. POST /admin/api/workspaces/:id/sleep clears pending escalation and sleeps cleanly under workspace locks.
+      const sleepRes = await fetch(`${base}/admin/api/workspaces/${encodeURIComponent(ws.id)}/sleep`, {
+        method: 'POST',
+        headers: { cookie: adminCookie },
+      })
+      assert.equal(sleepRes.status, 200)
+      const afterAdminSleep = await app.webWorkspaceStore.getWorkspace(ws.id)
+      assert.equal(afterAdminSleep?.status, 'sleeping')
+      assert.equal(afterAdminSleep?.pending_workspace_kind, null)
     } finally {
       await svcVncBridge?.close().catch(() => undefined)
       await vncBridge?.close().catch(() => undefined)

@@ -60,6 +60,11 @@ export function registerAutomationAuditHardeningTests({ reqJson }) {
         'putArtifactBlobFromStream must reject symlinked shard directory',
       )
       assert.equal(existsSync(join(outsideDir, sha1)), false, 'must never write blob outside artifactsDir')
+      const rejectedBlobRow = await db.get(
+        'SELECT sha256 FROM artifact_blobs WHERE tenant_id = $1 AND sha256 = $2',
+        [tenantId, sha1],
+      )
+      assert.equal(rejectedBlobRow, undefined, 'rejected symlinked shard directory must not leave an orphan artifact_blobs row')
 
       // 2. If an artifact_blobs row points through a symlinked shard dir to an outside file, openArtifactStream must return undefined.
       writeFileSync(join(outsideDir, sha1), payload1)

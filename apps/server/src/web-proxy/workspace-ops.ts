@@ -67,7 +67,13 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
       for (const tunnel of vncTunnels) {
         if (!activeTunnels.has(tunnel)) continue
         if (!(tunnel.authKind === 'admin' && tunnel.userId === 'bootstrap')) {
-          const person = await store.user(tunnel.userId).catch(() => undefined)
+          let person: User | undefined
+          try {
+            person = await store.user(tunnel.userId)
+          } catch (_transientUserErr) {
+            // Transient DB error must not disconnect active VNC sessions; next sweep re-checks.
+            continue
+          }
           if (
             person === undefined
             || person.status !== 'active'
@@ -79,7 +85,13 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
           }
         }
         if (tunnel.approvalId !== undefined && deps.approvalStore !== undefined) {
-          const apr = await deps.approvalStore.getApprovalRow(tunnel.approvalId).catch(() => undefined)
+          let apr: Awaited<ReturnType<NonNullable<typeof deps.approvalStore>['getApprovalRow']>>
+          try {
+            apr = await deps.approvalStore.getApprovalRow(tunnel.approvalId)
+          } catch (_transientAprErr) {
+            // Transient DB error must not disconnect active VNC sessions; next sweep re-checks.
+            continue
+          }
           if (apr === undefined || apr.status !== 'pending' || Number(apr.expires_at) <= now) {
             destroyTunnel(tunnel)
           }
@@ -476,12 +488,13 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
         requireNoPendingEscalation: true,
       }, now)
       if (demoted !== undefined) return demoted
-      // Workspace was concurrently locked or escalated while stopping; only record sleeping state without overwriting tier.
+      // Workspace was concurrently locked or escalated while stopping; only record sleeping if still running.
       await workspaceStore.updateWorkspace(workspace.id, {
         status: 'sleeping',
         internalEndpoint: null,
         vncInternalEndpoint: null,
         stoppedAt: now,
+        expectedStatus: 'running',
       }, now)
       return undefined
     }
@@ -499,6 +512,7 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
         internalEndpoint: null,
         vncInternalEndpoint: null,
         stoppedAt: now,
+        expectedStatus: 'running',
       }, now)
       return undefined
     }

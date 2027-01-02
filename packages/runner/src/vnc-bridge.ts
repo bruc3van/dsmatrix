@@ -334,6 +334,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     let clientStage: 'cli-ver' | 'cli-sec-choice' | 'passthrough' = 'cli-ver'
     let clientRawBuf = Buffer.alloc(0)
     let wsFrameBuf = initialHead.byteLength > 0 ? Buffer.from(initialHead) : Buffer.alloc(0)
+    let inFragmentedMessage = false
     let pendingClientAfterAuth: Buffer[] = []
     let pendingClientBytes = 0
     let tcpPaused = false
@@ -559,6 +560,20 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
           continue
         }
         if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
+          // RFC 6455 §5.4: continuation frames require an open fragmented message, and data frames cannot interrupt one.
+          if (opcode === 0x0) {
+            if (!inFragmentedMessage) {
+              cleanup()
+              return
+            }
+            if (fin) inFragmentedMessage = false
+          } else {
+            if (inFragmentedMessage) {
+              cleanup()
+              return
+            }
+            if (!fin) inFragmentedMessage = true
+          }
           handleClientRfbPayload(data)
         }
       }
