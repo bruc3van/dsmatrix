@@ -438,7 +438,8 @@ export function verifyFeishuWebhook(
     : typeof senderId['user_id'] === 'string'
       ? senderId['user_id']
       : null
-  const chatType: 'p2p' | 'group' = msg['chat_type'] === 'group' ? 'group' : 'p2p'
+  const rawChatType = typeof msg['chat_type'] === 'string' ? msg['chat_type'].trim().toLowerCase() : ''
+  const chatType: 'p2p' | 'group' = rawChatType === '' || rawChatType === 'p2p' ? 'p2p' : 'group'
   const messageId = typeof msg['message_id'] === 'string' && msg['message_id'].trim() !== ''
     ? msg['message_id'].trim()
     : null
@@ -457,7 +458,8 @@ export function verifyFeishuWebhook(
       text = msg['content'].trim()
     }
   }
-  const dedupKey = messageId ?? eventId ?? (nonce !== '' && ts !== '' ? `${ts}:${nonce}` : null)
+  const bodyFingerprint = createHash('sha256').update(`${ts}:${nonce}:${rawBody}`, 'utf8').digest('hex').slice(0, 16)
+  const dedupKey = messageId ?? eventId ?? (nonce !== '' && ts !== '' ? `${ts}:${nonce}` : `fs_sig:${bodyFingerprint}`)
   return {
     provider: 'feishu',
     externalChatId: chatId,
@@ -511,7 +513,7 @@ export function verifyDingTalkWebhook(
   const sigFingerprint = createHash('sha256').update(`${tsRaw}:${signRaw}:${rawBody}`, 'utf8').digest('hex').slice(0, 16)
   const dedupKey = messageId !== null ? `dt:${messageId}` : `dt_sig:${sigFingerprint}`
   const convType = String(payload['conversationType'] ?? '').trim().toLowerCase()
-  const chatType: 'p2p' | 'group' = convType === '2' || convType === 'group' ? 'group' : 'p2p'
+  const chatType: 'p2p' | 'group' = convType === '' || convType === '1' || convType === 'p2p' || convType === 'single' ? 'p2p' : 'group'
   return {
     provider: 'dingtalk',
     externalChatId: chatId,
@@ -538,6 +540,9 @@ export function verifyWeComWebhook(
   const msgSig = (query.get('msg_signature') ?? '').trim()
   const timestamp = (query.get('timestamp') ?? '').trim()
   const nonce = (query.get('nonce') ?? '').trim()
+  if (msgSig === '' || nonce === '') {
+    throw new HttpError(401, 'missing_im_signature')
+  }
   const tsSec = parseTimestampSeconds(timestamp)
   if (!Number.isFinite(tsSec) || Math.abs(now / 1000 - tsSec) > MAX_WEBHOOK_SKEW_SECONDS) {
     throw new HttpError(401, 'invalid_im_timestamp')

@@ -707,6 +707,11 @@ export const feishuWsDriver: ImChannelDriver = {
     let ws: AdapterWebSocket | undefined
     let activeAbort = new AbortController()
     let establishTask: Promise<void> | undefined
+    const inFlightTasks = new Set<Promise<void>>()
+    const trackTask = (task: Promise<void>): void => {
+      inFlightTasks.add(task)
+      void task.finally(() => { inFlightTasks.delete(task) })
+    }
     let pingTimer: ReturnType<typeof setTimeout> | undefined
     let pongTimer: ReturnType<typeof setTimeout> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -1074,18 +1079,24 @@ export const feishuWsDriver: ImChannelDriver = {
           : {}
         pingIntervalMs = clampPingIntervalMs(Number(clientCfg['PingInterval']))
 
+        let sockClosed = false
+        let earlyCloseDetail = ''
         nextWs = await connectAdapterWebSocket(
           wsUrl.href,
           {
             onText: () => undefined,
             onBinary: (data) => {
               if (nextWs === undefined) return
-              void handleBinaryFrame(nextWs, data).catch((err: unknown) => {
+              trackTask(handleBinaryFrame(nextWs, data).catch((err: unknown) => {
                 if (!stopped) handlers.onStatus('error', err instanceof Error ? err.message : String(err))
-              })
+              }))
             },
             onClose: (code, reason) => {
-              if (ws !== nextWs) return
+              if (nextWs === undefined || ws !== nextWs) {
+                sockClosed = true
+                earlyCloseDetail = `ws_closed:${String(code)}:${reason}`
+                return
+              }
               ws = undefined
               clearHeartbeats()
               fragments.clear()
@@ -1101,15 +1112,20 @@ export const feishuWsDriver: ImChannelDriver = {
           },
           { timeoutMs: 12_000, signal: connAbort.signal },
         )
-        if (stopped) {
+        if (stopped || connAbort.signal.aborted) {
           nextWs.close(1000, 'stopped')
+          return
+        }
+        if (sockClosed) {
+          connAbort.abort()
+          scheduleReconnect(earlyCloseDetail || 'ws_closed_early')
           return
         }
         ws = nextWs
         backoffMs = 2_000
         handlers.onStatus('connected')
         schedulePing(nextWs)
-        void loadBotIdentity()
+        trackTask(loadBotIdentity())
       } catch (err) {
         if (stopped) return
         if (isPermanentAuthError(err)) {
@@ -1366,6 +1382,9 @@ export const feishuWsDriver: ImChannelDriver = {
         ws = undefined
         if (establishTask !== undefined) {
           await establishTask.catch(() => undefined)
+        }
+        if (inFlightTasks.size > 0) {
+          await Promise.allSettled([...inFlightTasks])
         }
         handlers.onStatus('disconnected')
       },

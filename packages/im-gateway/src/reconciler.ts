@@ -72,6 +72,8 @@ export class AccountReconciler {
   private readonly running = new Map<string, RunningEntry>()
   private readonly pendingStatus = new Map<string, AccountStatusReport>()
   private readonly pendingStops = new Set<Promise<void>>()
+  private readonly pendingInbound = new Set<Promise<void>>()
+  private readonly closeAbort = new AbortController()
   private reconcileTimer: ReturnType<typeof setInterval> | undefined
   private statusTimer: ReturnType<typeof setInterval> | undefined
   private wakeTimer: ReturnType<typeof setTimeout> | undefined
@@ -253,6 +255,9 @@ export class AccountReconciler {
     const timeoutMs = hasInlineMedia ? 30_000 : 15_000
     const body = JSON.stringify({ ...event, instanceId: this.opts.instanceId })
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (entry.stopped || this.closed) {
+        throw new Error('im_account_lease_expired_or_stopped')
+      }
       try {
         const res = await this.fetchImpl(`${this.callbackBase}/internal/im/inbound`, {
           method: 'POST',
@@ -261,9 +266,12 @@ export class AccountReconciler {
             'content-type': 'application/json',
           },
           body,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), this.closeAbort.signal]),
         })
-        if (res.ok) return
+        if (res.ok) {
+          void res.body?.cancel().catch(() => undefined)
+          return
+        }
         if (res.status === 409) {
           let errCode = ''
           let parsed409: unknown
@@ -281,18 +289,35 @@ export class AccountReconciler {
           }
           throw new Error(errCode !== '' ? `inbound_http_409:${errCode}` : 'inbound_http_409')
         }
+        void res.body?.cancel().catch(() => undefined)
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           throw new Error(`inbound_http_${String(res.status)}`)
         }
         lastError = new Error(`inbound_http_${String(res.status)}`)
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err))
+        if (entry.stopped || this.closed) throw lastError
         if (lastError.message.startsWith('inbound_http_4') && !lastError.message.startsWith('inbound_http_429')) {
           throw lastError
         }
       }
       if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)))
+        await new Promise<void>((resolveDelay) => {
+          if (entry.stopped || this.closed) {
+            resolveDelay()
+            return
+          }
+          const onAbort = (): void => {
+            clearTimeout(delayTimer)
+            resolveDelay()
+          }
+          const delayTimer = setTimeout(() => {
+            this.closeAbort.signal.removeEventListener('abort', onAbort)
+            resolveDelay()
+          }, 200 * (attempt + 1))
+          delayTimer.unref?.()
+          this.closeAbort.signal.addEventListener('abort', onAbort, { once: true })
+        })
       }
     }
     throw lastError ?? new Error('inbound_delivery_failed')
@@ -362,7 +387,13 @@ export class AccountReconciler {
               }
               throw new Error('im_account_lease_expired_or_stopped')
             }
-            await this.postInbound(event, entry)
+            const task = this.postInbound(event, entry)
+            this.pendingInbound.add(task)
+            try {
+              await task
+            } finally {
+              this.pendingInbound.delete(task)
+            }
           },
           onCursor: (cursor) => {
             if (entry.stopped || this.closed || performance.now() >= entry.leaseDeadlineMono) return
@@ -528,6 +559,7 @@ export class AccountReconciler {
 
   async close(): Promise<void> {
     this.closed = true
+    this.closeAbort.abort()
     if (this.reconcileTimer !== undefined) {
       clearInterval(this.reconcileTimer)
       this.reconcileTimer = undefined
@@ -546,6 +578,9 @@ export class AccountReconciler {
     }
     if (this.pendingStops.size > 0) {
       await Promise.allSettled([...this.pendingStops])
+    }
+    if (this.pendingInbound.size > 0) {
+      await Promise.allSettled([...this.pendingInbound])
     }
     if (this.inFlightStatusFlush !== undefined) {
       await this.inFlightStatusFlush.catch(() => undefined)

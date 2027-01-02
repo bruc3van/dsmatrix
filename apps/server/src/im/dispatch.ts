@@ -234,6 +234,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
   }): Promise<{
     runId: string | null
     cancelledByStop?: boolean
+    claimLost?: boolean
     resetNotice?: string
     wakingWorkspace?: boolean
     alreadyAcked?: boolean
@@ -271,7 +272,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
           const resetRes = await imStore.resetChatSessionDshSession(input.session.id, {
             ...(input.claimToken !== undefined ? { expectedActiveRunId: input.claimToken } : {}),
           })
-          if (!resetRes.updated) return { runId: null }
+          if (!resetRes.updated) return { runId: null, claimLost: true }
           currentSessionVersion = resetRes.sessionVersion
           resetNotice = '原会话已删除，已自动为您开启新会话。'
         }
@@ -280,7 +281,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
           ...(input.claimToken !== undefined ? { expectedActiveRunId: input.claimToken } : {}),
           deviceId: targetDev,
         })
-        if (!resetRes.updated) return { runId: null }
+        if (!resetRes.updated) return { runId: null, claimLost: true }
         currentSessionVersion = resetRes.sessionVersion
         resetNotice = '工作区已更新，已自动为您开启新会话。'
       }
@@ -347,7 +348,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (bindStatus === 'bound') {
           alreadyAcked = true
         } else if (bindStatus === 'taken_over') {
-          return { runId: null, alreadyAcked: false }
+          return { runId: null, claimLost: true, alreadyAcked: false }
         } else {
           if (existingBefore === undefined) {
             await automationStore.cancelRun(resolvedRun.id, input.person.id, 'cancelled_via_im', 'user').catch(() => undefined)
@@ -629,11 +630,8 @@ export function createImDispatch(deps: ImDispatchDeps) {
         resolveImPolicy: (person) => deps.resolveImPolicy(person),
         resolvePersonApprovalActor: (person) => deps.resolvePersonApprovalActor(person),
         replyNotice: (ev, title, body, sid) => replyNotice(ev, title, body, sid),
-        event,
-        provider,
-        cmd: cmd?.kind === 'approval' ? cmd : undefined,
-        senderPerson,
-        matchedSubject: resolvedSender?.matchedSubject,
+        event, provider, cmd: cmd?.kind === 'approval' ? cmd : undefined, senderPerson, matchedSubject: resolvedSender?.matchedSubject,
+        ...(account !== undefined ? { accountScope: account.scope } : {}),
       })
     }
 
@@ -965,7 +963,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       await replyNotice(event, '已加入任务队列', `当前任务执行中，已加入排队（第 ${String(slot.position)} 位）。`, session.id)
       return { ok: true, dispatched: false, queued: true, queuePosition: slot.position }
     }
-    let result: { runId: string | null; cancelledByStop?: boolean; resetNotice?: string; wakingWorkspace?: boolean }
+    let result: { runId: string | null; cancelledByStop?: boolean; claimLost?: boolean; resetNotice?: string; wakingWorkspace?: boolean }
     try {
       result = await dispatchWorkspaceRun({
         person: senderPerson, session: slot.session, prompt: effectivePrompt,
@@ -978,7 +976,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       await imStore.releaseSessionClaim(session.id, slot.claimToken).catch(() => undefined)
       throw dispatchErr
     }
-    if (result.cancelledByStop === true) {
+    if (result.cancelledByStop === true || result.claimLost === true) {
       return { ok: true, dispatched: false, reason: 'stopped' }
     }
     if (result.runId === null) {
@@ -1109,6 +1107,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
           msg = nextClaim.nextMsg
           continue
         }
+        if (dispatched.claimLost === true) return
         if (dispatched.cancelledByStop === true) {
           if (!queueItemCommitted) await imStore.ackSessionQueueMessage(msg.id)
           return

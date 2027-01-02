@@ -24,7 +24,7 @@ import type { Db } from '../db.ts'
 import { HttpError } from '../http.ts'
 import type { Store, User } from '../store.ts'
 import { isEligibleImMember } from './identity.ts'
-import type { ImStore } from './store.ts'
+import { ACTIVE_IM_RUN_STATUSES, type ImStore } from './store.ts'
 
 export { isApprovalIntentPayload, isInteractiveUserQuestionPayload }
 
@@ -37,7 +37,6 @@ export interface PendingInteractiveUserQuestion {
 
 const MAX_IM_APPROVAL_BODY_CHARS = 3_200
 const MAX_HANDOFF_CHAIN_HOPS = 16
-const ACTIVE_IM_RUN_STATUSES = new Set(['pending', 'running', 'awaiting_approval', 'awaiting_takeover'])
 
 export function parseJsonObjectSafe(raw: string | null | undefined): Record<string, unknown> {
   if (raw === null || raw === undefined || raw.trim() === '') return {}
@@ -192,8 +191,8 @@ export async function findPendingInteractiveUserQuestionForRun(
     `SELECT id, short_code, run_id, kind, payload_json, created_at
      FROM approval_requests
      WHERE tenant_id = $1 AND run_id = $2 AND status = 'pending' AND expires_at > $3
-     ORDER BY created_at DESC, id DESC
-     LIMIT 10`,
+     ORDER BY created_at ASC, id ASC
+     LIMIT 50`,
     [tenantId, runId, now],
   )
   if (rows.length === 0) return undefined
@@ -211,8 +210,8 @@ export async function findPendingInteractiveUserQuestionForRun(
     }
   }
   if (interactiveRows.length === 0) return undefined
-  // Pick the oldest pending interactive question deterministically (rows are DESC, so reverse last).
-  const oldest = interactiveRows.at(-1)
+  // Pick the oldest pending interactive question deterministically (rows are ordered ASC).
+  const oldest = interactiveRows[0]
   if (oldest === undefined) return undefined
   return {
     id: oldest.row.id,
@@ -349,6 +348,7 @@ export async function handleImApprovalAction(input: {
   readonly cmd: Extract<ParsedImCommand, { kind: 'approval' }> | undefined
   readonly senderPerson: User | undefined
   readonly matchedSubject: string | undefined
+  readonly accountScope?: 'tenant' | 'user'
 }): Promise<{ ok: true; dispatched: false; approvalId?: string; status?: string; reason?: string }> {
   const { event, provider, cmd } = input
   const action = event.cardAction?.action ?? cmd?.action
@@ -376,6 +376,13 @@ export async function handleImApprovalAction(input: {
     }
     await input.replyNotice(event, '无权操作审批', '未能验证您的企业成员身份或当前角色禁止执行审批操作。')
     return { ok: true, dispatched: false, reason: 'approver_unauthorized' }
+  }
+  if (event.transportMode === 'gateway' && input.accountScope === 'user') {
+    const userPolicy = await input.resolveImPolicy(approverPerson)
+    if (!userPolicy.personalWeixinEnabled) {
+      await input.replyNotice(event, '个人微信通道未开放', '管理员尚未向您所在场景包开放个人微信调度权限。')
+      return { ok: true, dispatched: false, reason: 'personal_weixin_disabled' }
+    }
   }
 
   let approvalId = event.cardAction?.approvalId ?? ''
