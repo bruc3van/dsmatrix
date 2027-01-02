@@ -547,18 +547,13 @@ function isEnvAssignment(tok: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)
 }
 
-const ENV_VALUE_FLAGS = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string'])
-const SUDO_VALUE_FLAGS = new Set([
-  '-u', '--user',
-  '-g', '--group',
-  '-C', '--close-from',
-  '-D', '--chdir',
-  '-h', '--host',
-  '-p', '--prompt',
-  '-r', '--role',
-  '-t', '--type',
-  '-T', '--command-timeout',
-  '-U', '--other-user',
+const ENV_LONG_VALUE_FLAGS = new Set(['--unset', '--chdir', '--split-string'])
+const ENV_SHORT_VALUE_CHARS = new Set(['u', 'C', 'S'])
+const SUDO_SHORT_VALUE_CHARS = new Set(['u', 'g', 'C', 'D', 'h', 'p', 'r', 't', 'T', 'U'])
+const SUDO_LONG_VALUE_FLAGS = new Set([
+  '--user', '--group', '--close-from', '--chdir',
+  '--host', '--prompt', '--role', '--type',
+  '--command-timeout', '--other-user',
 ])
 
 interface LeadingCommandInfo {
@@ -601,16 +596,26 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
         if (current === undefined) break
         const val = current.value
         if (val === '--') { idx += 1; break }
-        if (val === '-C' || val === '--chdir') { const d = tokens[idx + 1]?.value; if (d) chdir = d; idx += 2; continue }
+        if (val === '--chdir') { const d = tokens[idx + 1]?.value; if (d) chdir = d; idx += 2; continue }
         if (val.startsWith('--chdir=')) { const d = val.slice('--chdir='.length); if (d !== '') chdir = d; idx += 1; continue }
-        const shortS = /^-[a-zA-Z]*S([\s\S]*)$/u.exec(val)
-        if (val === '-S' || val === '--split-string' || val.startsWith('--split-string=') || shortS !== null) {
-          if (val.startsWith('--split-string=')) { pendingSplit = val.slice('--split-string='.length); idx += 1 }
-          else if (shortS !== null && shortS[1] !== undefined && shortS[1] !== '') { pendingSplit = shortS[1]; idx += 1 }
-          else { pendingSplit = tokens[idx + 1]?.value; idx += 2 }
+        if (val === '--split-string') { pendingSplit = tokens[idx + 1]?.value; idx += 2; continue }
+        if (val.startsWith('--split-string=')) { pendingSplit = val.slice('--split-string='.length); idx += 1; continue }
+        if (ENV_LONG_VALUE_FLAGS.has(val)) { idx += 2; continue }
+        if (val.startsWith('-') && !val.startsWith('--') && val.length > 1) {
+          let consumedNext = false
+          for (let j = 1; j < val.length; j += 1) {
+            const ch = val.charAt(j)
+            if (!ENV_SHORT_VALUE_CHARS.has(ch)) continue
+            const attached = val.slice(j + 1)
+            const flagVal = attached !== '' ? attached : tokens[idx + 1]?.value
+            if (attached === '') consumedNext = true
+            if (ch === 'C' && flagVal !== undefined && flagVal !== '') chdir = flagVal
+            else if (ch === 'S' && flagVal !== undefined) pendingSplit = flagVal
+            break
+          }
+          idx += consumedNext ? 2 : 1
           continue
         }
-        if (ENV_VALUE_FLAGS.has(val)) { idx += 2; continue }
         if (val.startsWith('-') || isEnvAssignment(val)) { idx += 1; continue }
         break
       }
@@ -684,9 +689,23 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
         const val = tokens[idx]?.value
         if (val === undefined) break
         if (val === '--') { idx += 1; break }
-        if (val === '-D' || val === '--chdir') { const d = tokens[idx + 1]?.value; if (d) chdir = d; idx += 2; continue }
+        if (val === '--chdir') { const d = tokens[idx + 1]?.value; if (d) chdir = d; idx += 2; continue }
         if (val.startsWith('--chdir=')) { const d = val.slice('--chdir='.length); if (d !== '') chdir = d; idx += 1; continue }
-        if (SUDO_VALUE_FLAGS.has(val)) { idx += 2; continue }
+        if (SUDO_LONG_VALUE_FLAGS.has(val)) { idx += 2; continue }
+        if (val.startsWith('-') && !val.startsWith('--') && val.length > 1) {
+          let consumedNext = false
+          for (let j = 1; j < val.length; j += 1) {
+            const ch = val.charAt(j)
+            if (!SUDO_SHORT_VALUE_CHARS.has(ch)) continue
+            const attached = val.slice(j + 1)
+            const flagVal = attached !== '' ? attached : tokens[idx + 1]?.value
+            if (attached === '') consumedNext = true
+            if (ch === 'D' && flagVal !== undefined && flagVal !== '') chdir = flagVal
+            break
+          }
+          idx += consumedNext ? 2 : 1
+          continue
+        }
         if (val.startsWith('-') || isEnvAssignment(val)) { idx += 1; continue }
         break
       }

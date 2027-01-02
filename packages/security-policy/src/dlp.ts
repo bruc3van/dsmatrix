@@ -181,7 +181,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['authorization', 'cookie', 'set-cookie'],
-    pattern: '"(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^"\\r\\n]{8,4096})"|\'(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\'\\r\\n]{8,4096})\'|(?<![A-Za-z0-9])(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,4096})',
+    pattern: '"(?:authorization|cookie|set-cookie)\\s*:[ \\t]*(?!\\[REDACTED:|<REDACTED|(?:bearer|basic)[ \\t]*")(\\S[^"\\r\\n]{7,4095})"|\'(?:authorization|cookie|set-cookie)\\s*:[ \\t]*(?!\\[REDACTED:|<REDACTED|(?:bearer|basic)[ \\t]*\')(\\S[^\'\\r\\n]{7,4095})\'|(?<![A-Za-z0-9])(?:authorization|cookie|set-cookie)\\s*:[ \\t]*(?!\\[REDACTED:|<REDACTED|(?:bearer|basic)[ \\t]*(?:\\r|\\n|$))(\\S[^\\r\\n]{7,4095})',
   },
   {
     id: 'auth-bearer-basic',
@@ -932,6 +932,7 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
 
 export interface CrossChunkDlpBoundaryMatch {
   readonly match: DlpMatch
+  readonly currentStart: number
   readonly currentEnd: number
 }
 
@@ -939,7 +940,8 @@ const CROSS_CHUNK_CURRENT_PREFIX_CHARS = 16_384
 
 /**
  * Scans the concatenation of a prior chunk's tail and the prefix of the current chunk,
- * returning only matches that strictly span the boundary between the two chunks.
+ * returning matches whose full rule span starts in the prior chunk and whose secret ends
+ * in the current chunk (including prefix-delimited secrets split right after the keyword).
  */
 export function scanCrossChunkBoundary(
   engine: CompiledDlpEngine,
@@ -957,8 +959,12 @@ export function scanCrossChunkBoundary(
   const scan = engine.scanText(prevTail + head, options)
   const matches: CrossChunkDlpBoundaryMatch[] = []
   for (const match of scan.matches) {
-    if (match.secretStart < boundaryIdx && match.secretEnd > boundaryIdx) {
-      matches.push({ match, currentEnd: Math.min(currentText.length, match.secretEnd - boundaryIdx) })
+    if (match.start < boundaryIdx && match.secretEnd > boundaryIdx) {
+      const currentStart = Math.max(0, Math.min(currentText.length, match.secretStart - boundaryIdx))
+      const currentEnd = Math.min(currentText.length, match.secretEnd - boundaryIdx)
+      if (currentEnd > currentStart) {
+        matches.push({ match, currentStart, currentEnd })
+      }
     }
   }
   return { matches, timedOut: scan.timedOut }

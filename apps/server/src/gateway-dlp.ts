@@ -1009,7 +1009,7 @@ export async function inspectGatewaySlots(options: {
             } else if (effectiveAction === 'redact') {
               anyRedacted = true
               if (!anyBlocked) {
-                slot.set(item.match.placeholder + currentText.slice(item.currentEnd))
+                slot.set(currentText.slice(0, item.currentStart) + item.match.placeholder + currentText.slice(item.currentEnd))
                 rewroteBody = true
               }
             }

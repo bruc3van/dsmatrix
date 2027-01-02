@@ -14,6 +14,7 @@ import {
   validateCustomDlpPattern,
   validateSafeRegexPattern,
 } from '@dsmatrix/security-policy'
+import { decodeAnsiCSingleQuoted } from '../../../packages/security-policy/src/command-inline.ts'
 
 export function runCommandInlineBlindReviewRegressions({ ws, home, clientHome }) {
   const rules = buildBuiltinFileRules({ protectSensitiveRead: true, protectEnvFiles: true })
@@ -215,8 +216,45 @@ export function runCommandInlineBlindReviewRegressions({ ws, home, clientHome })
   for (const safeCmd of [
     'node --input-type module -e "console.log(1 + 2)"',
     'python3.12 -c "print(1 + 1)"',
+    'echo "$' + "'rm'" + '"',
+    'echo "$' + "'\\\\x72\\\\x6d'" + '"',
+    'echo .env | xargs -0in rm',
   ]) {
     assert.equal(evaluateCommand(safeCmd, strictCmd, rules, fCtx).effect, 'allow', `benign command must allow: ${safeCmd}`)
+  }
+
+  // ANSI-C control escapes, out-of-range \U, and surrogate pairs
+  assert.equal(decodeAnsiCSingleQuoted("\\cM'", 0).value, '\r')
+  assert.equal(decodeAnsiCSingleQuoted("\\cJ'", 0).value, '\n')
+  assert.equal(decodeAnsiCSingleQuoted("\\c\\\\'", 0).value, '\x1c')
+  assert.equal(decodeAnsiCSingleQuoted("\\U12345678'", 0).value, '\ufffd')
+  assert.equal(decodeAnsiCSingleQuoted("\\uD83D\\uDE00'", 0).value, '😀')
+
+  // xargs/env combined short-flag bypasses (-0en, -0in, -0ln, -0da, -0Ea, -0aS, env -uS/-CS/-C~)
+  for (const flagBypass of [
+    'echo .env | xargs -0en rm',
+    'echo .env | xargs -0in rm n',
+    'echo .env | xargs -0i rm {}',
+    'echo .env | xargs -0ln rm',
+    'echo .env | xargs -0da rm',
+    'echo .env | xargs -0Ea rm',
+    'echo .env | xargs -0aS rm',
+    'echo / | xargs -0da rm -rf',
+    'echo / | xargs -0en rm -rf',
+    'cat files | xargs -0in rm -rf n',
+    'cat files | xargs -0i rm -rf {}',
+    'env -uS rm -rf /',
+    'env -CS rm -rf /',
+    'env -C~/.ssh cat id_rsa',
+    'cat files | xargs env -uS rm -rf',
+    'cat files | xargs env -CS rm -rf',
+    'echo ~/.ssh/id_rsa | xargs -0n1I% cp % out.txt',
+  ]) {
+    assert.notEqual(
+      evaluateCommand(flagBypass, strictCmd, rules, fCtx).effect,
+      'allow',
+      `combined short-flag bypass must not allow: ${flagBypass}`,
+    )
   }
 
   // DLP: extended invisible format/bidi normalization, underscore-adjacent Bearer/Authorization, and ReDoS bounds

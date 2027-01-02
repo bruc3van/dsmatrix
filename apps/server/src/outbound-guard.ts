@@ -20,7 +20,7 @@ import dnsPromises from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import tls from 'node:tls'
 import zlib from 'node:zlib'
 import { assertSafeImEndpointUrl, isBlockedIpAddress } from '@dsmatrix/im-adapters'
@@ -601,14 +601,18 @@ function getCustomCaBundle(tlsCaPem: string): readonly string[] {
 }
 
 const SUPPORTED_ENCODINGS = new Set(['gzip', 'x-gzip', 'deflate', 'br'])
+const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+const BOMB_RATIO_MIN_BYTES = 4 * 1024 * 1024
+const SSE_BOMB_RATIO_MIN_BYTES = 16 * 1024 * 1024
+const MAX_DECOMPRESSION_RATIO = 100
 
 function maybeDecompressResponseStream(
   res: http.IncomingMessage,
   headers: Headers,
-): { stream: Readable; destroy: (reason: Error) => void } {
+): { stream: Readable; destroy: (reason: Error) => void; decompressed: boolean } {
   const rawEncoding = headers.get('content-encoding')
   if (rawEncoding === null || rawEncoding.trim() === '') {
-    return { stream: res, destroy: (reason) => { res.destroy(reason) } }
+    return { stream: res, destroy: (reason) => { res.destroy(reason) }, decompressed: false }
   }
   const encodings = rawEncoding
     .split(',')
@@ -616,33 +620,111 @@ function maybeDecompressResponseStream(
     .filter(part => part !== '' && part !== 'identity')
   if (encodings.length === 0) {
     headers.delete('content-encoding')
-    return { stream: res, destroy: (reason) => { res.destroy(reason) } }
+    return { stream: res, destroy: (reason) => { res.destroy(reason) }, decompressed: false }
   }
   if (encodings.length > 3 || !encodings.every(enc => SUPPORTED_ENCODINGS.has(enc))) {
     // Keep unsupported encodings intact so downstream enforcing DLP can fail closed.
-    return { stream: res, destroy: (reason) => { res.destroy(reason) } }
+    return { stream: res, destroy: (reason) => { res.destroy(reason) }, decompressed: false }
   }
+
+  const isEventStream = (headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')
+  const ratioCheckThreshold = isEventStream ? SSE_BOMB_RATIO_MIN_BYTES : BOMB_RATIO_MIN_BYTES
+  let compressedBytes = 0
+  let decompressedBytes = 0
+  let pipelineStarted = false
+  let destroyed = false
   const decoders: Array<ReturnType<typeof zlib.createGunzip> | ReturnType<typeof zlib.createInflate> | ReturnType<typeof zlib.createBrotliDecompress>> = []
-  let current: Readable = res
-  for (let i = encodings.length - 1; i >= 0; i -= 1) {
-    const enc = encodings[i]
-    const decoder = enc === 'br'
-      ? zlib.createBrotliDecompress()
-      : enc === 'deflate'
-        ? zlib.createInflate()
-        : zlib.createGunzip()
-    decoders.push(decoder)
-    current.on('error', (err) => { decoder.destroy(err) })
-    current = current.pipe(decoder)
+
+  const destroyAll = (reason?: Error): void => {
+    if (destroyed) return
+    destroyed = true
+    res.destroy(reason)
+    for (const dec of decoders) dec.destroy(reason)
   }
+
+  const failPipeline = (err: Error): void => {
+    destroyAll(err)
+    if (!output.destroyed) output.destroy(err)
+  }
+
+  const output = new Transform({
+    transform(chunk, _enc, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+      decompressedBytes += buf.byteLength
+      if (
+        (!isEventStream && decompressedBytes > MAX_DECOMPRESSED_BYTES)
+        || (decompressedBytes > ratioCheckThreshold && decompressedBytes > Math.max(1, compressedBytes) * MAX_DECOMPRESSION_RATIO)
+      ) {
+        const bombErr = new HttpError(502, 'outbound_decompression_limit', 'Upstream compressed response exceeded decompression safety limit')
+        destroyAll(bombErr)
+        callback(bombErr)
+        return
+      }
+      callback(null, buf)
+    },
+  })
+
+  const ensureDecoderPipeline = (): ReturnType<typeof zlib.createGunzip> | ReturnType<typeof zlib.createInflate> | ReturnType<typeof zlib.createBrotliDecompress> => {
+    if (pipelineStarted) return decoders[0] as ReturnType<typeof zlib.createGunzip>
+    pipelineStarted = true
+    for (let i = encodings.length - 1; i >= 0; i -= 1) {
+      const enc = encodings[i]
+      const decoder = enc === 'br'
+        ? zlib.createBrotliDecompress()
+        : enc === 'deflate'
+          ? zlib.createInflate()
+          : zlib.createGunzip()
+      decoder.on('error', (err) => { failPipeline(err instanceof Error ? err : new Error(String(err))) })
+      decoders.push(decoder)
+    }
+    for (let i = 0; i < decoders.length - 1; i += 1) {
+      const curr = decoders[i]
+      const next = decoders[i + 1]
+      if (curr !== undefined && next !== undefined) curr.pipe(next)
+    }
+    const last = decoders[decoders.length - 1]
+    if (last !== undefined) last.pipe(output)
+    return decoders[0] as ReturnType<typeof zlib.createGunzip>
+  }
+
+  // Defer zlib initialization until the first non-empty byte arrives so empty 200/202 responses
+  // carrying Content-Encoding: gzip/deflate/br resolve cleanly instead of throwing Z_BUF_ERROR.
+  res.on('data', (chunk: Buffer | string) => {
+    if (destroyed) return
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    if (buf.byteLength === 0) return
+    compressedBytes += buf.byteLength
+    const first = ensureDecoderPipeline()
+    if (!first.write(buf)) {
+      res.pause()
+      first.once('drain', () => {
+        if (!destroyed) res.resume()
+      })
+    }
+  })
+  res.once('end', () => {
+    if (destroyed) return
+    if (!pipelineStarted) {
+      output.end()
+      return
+    }
+    decoders[0]?.end()
+  })
+  res.once('error', (err) => {
+    failPipeline(err instanceof Error ? err : new Error(String(err)))
+  })
+  output.once('close', () => {
+    if (!destroyed) destroyAll()
+  })
+
   headers.delete('content-encoding')
   headers.delete('content-length')
   return {
-    stream: current,
+    stream: output,
     destroy: (reason) => {
-      res.destroy(reason)
-      for (const dec of decoders) dec.destroy(reason)
+      failPipeline(reason)
     },
+    decompressed: true,
   }
 }
 
@@ -703,11 +785,12 @@ export async function safeOutboundFetch(
     const cleanupAbort = (): void => {
       init.signal?.removeEventListener('abort', onAbort)
     }
+    const reqMethod = (init.method ?? 'GET').toUpperCase()
     const req = requester({
       hostname: cleanHost,
       port: Number(parsed.port) || (isHttps ? 443 : 80),
       path: parsed.pathname + parsed.search,
-      method: init.method ?? 'GET',
+      method: reqMethod,
       headers: reqHeaders,
       agent: false,
       ...(mode !== 'allow-all' ? { lookup: createPinnedLookup(mode) } : {}),
@@ -732,13 +815,15 @@ export async function safeOutboundFetch(
           headers.set(k, v)
         }
       }
-      const nullBody = status === 101 || status === 204 || status === 205 || status === 304
+      const nullBody = reqMethod === 'HEAD' || status === 101 || status === 204 || status === 205 || status === 304
       let webStream: ReadableStream<Uint8Array> | null = null
+      let decompressedStream = false
       if (nullBody) {
         res.resume()
         destroyResponse = (reason) => { res.destroy(reason) }
       } else {
         const decoded = maybeDecompressResponseStream(res, headers)
+        decompressedStream = decoded.decompressed
         destroyResponse = decoded.destroy
         webStream = Readable.toWeb(decoded.stream) as ReadableStream<Uint8Array>
         decoded.stream.once('end', cleanupAbort)
@@ -746,8 +831,10 @@ export async function safeOutboundFetch(
       }
       if (!settled) {
         settled = true
-        res.once('end', cleanupAbort)
-        res.once('close', cleanupAbort)
+        if (!decompressedStream) {
+          res.once('end', cleanupAbort)
+          res.once('close', cleanupAbort)
+        }
         resolveRes(new Response(webStream, { status, statusText: res.statusMessage ?? '', headers }))
       }
     })

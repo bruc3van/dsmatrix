@@ -396,6 +396,20 @@ async function handleUpstreamResponseWithDlp(
     && rawEncoding.split(',').map(s => s.trim()).filter(Boolean).some(enc => !TRANSPARENT_CONTENT_ENCODINGS.has(enc))
   const sessionId = upstream.headers.get('mcp-session-id')
   const enforcing = isDlpEnforcing(dlpCtx.dlp)
+  const emptyPassThrough = (extraHeaders: Record<string, string> = {}, cutFlag = false): DlpStreamResult => {
+    const emptyHeaders = { ...(rawType !== null && rawType !== '' ? { 'content-type': rawType } : {}), ...extraHeaders, 'cache-control': 'no-store', ...(sessionId !== null && sessionId !== '' ? { 'mcp-session-id': sessionId } : {}) }
+    return { tail: '', cut: cutFlag, type, dlpBlocked: false, sendResponse: () => { if (!ctx.res.headersSent && !ctx.res.destroyed && !ctx.res.closed) { ctx.res.writeHead(upstream.status, emptyHeaders); ctx.res.end() } } }
+  }
+  const sendJsonResult = (status: number, body: string, cutFlag: boolean, dlpBlocked: boolean, error: string, completed: boolean, extraHeaders: Record<string, string> = {}): DlpStreamResult => {
+    const hdrs = { 'content-type': 'application/json; charset=utf-8', 'content-length': String(Buffer.byteLength(body, 'utf8')), 'cache-control': 'no-store', ...extraHeaders, ...(sessionId !== null && sessionId !== '' ? { 'mcp-session-id': sessionId } : {}) }
+    return { tail: body.slice(-24_000), cut: cutFlag, type: 'application/json', dlpBlocked, responseHttpStatus: status, rpcSummary: { error, completed }, sendResponse: () => { if (!ctx.res.headersSent && !ctx.res.destroyed && !ctx.res.closed) { ctx.res.writeHead(status, hdrs); ctx.res.end(body) } } }
+  }
+
+  if (upstream.status === 204 || upstream.status === 205 || upstream.status === 304) {
+    idle.dispose()
+    await cancelResponseBody(upstream)
+    return emptyPassThrough()
+  }
 
   if (hasUnsupportedEncoding && enforcing) {
     idle.dispose()
@@ -769,25 +783,10 @@ async function handleUpstreamResponseWithDlp(
   }
 
   // Pass through responses with no response body (null body or 204 No Content); do not trust Content-Length: 0 headers blindly.
-  if (upstream.body === null || upstream.status === 204) {
+  if (upstream.body === null) {
     idle.dispose()
     await cancelResponseBody(upstream)
-    const emptyHeaders = {
-      ...(rawType !== null && rawType !== '' ? { 'content-type': rawType } : {}),
-      'cache-control': 'no-store',
-      ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-    }
-    return {
-      tail: '',
-      cut: false,
-      type,
-      dlpBlocked: false,
-      sendResponse: () => {
-        if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
-        ctx.res.writeHead(upstream.status, emptyHeaders)
-        ctx.res.end()
-      },
-    }
+    return emptyPassThrough()
   }
 
   const isExplicitJsonType = mediaType === 'application/json' || mediaType.endsWith('+json')
@@ -963,23 +962,11 @@ async function handleUpstreamResponseWithDlp(
       if (totalBytes === 0) {
         chunks.length = 0
         releaseRespBytes()
-        const emptyHeaders = {
-          ...(rawType !== null && rawType !== '' ? { 'content-type': rawType } : {}),
-          'content-length': '0',
-          'cache-control': 'no-store',
-          ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
+        if (cut && upstream.status >= 200 && upstream.status < 300 && upstream.status !== 202 && upstream.status !== 204 && upstream.status !== 205) {
+          const errPayload = JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Upstream MCP response stream terminated before any bytes were received', data: { type: 'upstream_stream_error' } } })
+          return sendJsonResult(502, errPayload, true, false, 'upstream_stream_error', false)
         }
-        return {
-          tail: '',
-          cut,
-          type,
-          dlpBlocked: false,
-          sendResponse: () => {
-            if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
-            ctx.res.writeHead(upstream.status, emptyHeaders)
-            ctx.res.end()
-          },
-        }
+        return emptyPassThrough({ 'content-length': '0' }, cut)
       }
 
       const rawBuf = Buffer.concat(chunks, totalBytes)
