@@ -99,6 +99,16 @@ export function runOfflineTemplateChecks(rootDir) {
     })
     assert.equal(emptyProf.stderr.includes('unbound variable'), false, `empty --profiles must not hit unbound variable: ${emptyProf.stderr}`)
   }
+  const pkgScriptText = readFileSync(pkgScriptPath, 'utf8')
+  assert.equal(
+    pkgScriptText.includes("'{{index .RepoDigests 0}}'"),
+    false,
+    'package-offline-server.sh must guard empty .RepoDigests when pulling multiple platforms sequentially',
+  )
+  assert.ok(
+    pkgScriptText.includes('{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}'),
+    'package-offline-server.sh must safely fall back from .RepoDigests to .Id',
+  )
 
   // Verify publish-r2-release.py multi-arch server bundle preparation and feed URL population.
   const r2Py = spawnSync(

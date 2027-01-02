@@ -200,10 +200,31 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker pull --platform "linux/$arch" "$server"
-docker pull --platform "linux/$arch" "$postgres"
-server_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$server")
-postgres_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$postgres")
+pull_and_resolve_digest() {
+  local ref="$1"
+  local pull_log
+  pull_log=$(mktemp "$work/pull-XXXXXX.log")
+  docker pull --platform "linux/$arch" "$ref" 2>&1 | tee "$pull_log" >&2
+  local digest=""
+  digest=$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' "$pull_log" | tail -n 1 || true)
+  rm -f "$pull_log"
+  if [[ -z "$digest" ]]; then
+    # Classic Docker image stores clear .RepoDigests when pulling a second platform for an existing tag.
+    digest=$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "$ref")
+  fi
+  if [[ -z "$digest" ]]; then
+    echo "Failed to resolve image digest for $ref (linux/$arch)" >&2
+    exit 1
+  fi
+  if [[ "$digest" == sha256:* ]]; then
+    printf '%s@%s\n' "${ref%:*}" "$digest"
+  else
+    printf '%s\n' "$digest"
+  fi
+}
+
+server_digest=$(pull_and_resolve_digest "$server")
+postgres_digest=$(pull_and_resolve_digest "$postgres")
 docker tag "$server" "$server_tag"
 docker tag "$postgres" "$postgres_tag"
 
@@ -212,8 +233,7 @@ if [[ ${#extra_sources[@]} -gt 0 ]]; then
   for idx in "${!extra_sources[@]}"; do
     src_ref="${extra_sources[$idx]}"
     dst_tag="${extra_tags[$idx]}"
-    docker pull --platform "linux/$arch" "$src_ref"
-    img_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$src_ref")
+    img_digest=$(pull_and_resolve_digest "$src_ref")
     extra_digests+=("$img_digest")
     docker tag "$src_ref" "$dst_tag"
   done
