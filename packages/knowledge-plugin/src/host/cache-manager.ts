@@ -144,7 +144,12 @@ import { join, resolve } from 'node:path'
     const safeSpaceDir = join(ctx.onDemandCacheDir, safeDirName)
     if (!isInsideDir(ctx.onDemandCacheDir, safeSpaceDir)) return
     const op = ctx.onDemandWriteChain.then(async () => {
-      if (!existsSync(safeSpaceDir)) return
+      const info = await lstat(safeSpaceDir).catch(() => undefined)
+      if (info === undefined) return
+      if (info.isSymbolicLink()) {
+        await removeSymlinkOrJunction(safeSpaceDir).catch(() => undefined)
+        return
+      }
       makeTreeWritable(safeSpaceDir)
       await rm(safeSpaceDir, { recursive: true, force: true }).catch(() => undefined)
     })

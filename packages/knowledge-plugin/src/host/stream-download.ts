@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { open, rm } from 'node:fs/promises'
+import { type FileHandle, open, rm } from 'node:fs/promises'
 import {
   createTooLargeError,
   FETCH_BLOB_TIMEOUT_MS,
@@ -19,6 +19,15 @@ import {
 
 /** Protocol ceiling for single knowledge base files (500 MiB). */
 export const MAX_PROTOCOL_FILE_BYTES = 524_288_000
+
+async function writeAllToHandle(out: FileHandle, view: Uint8Array): Promise<void> {
+  let offset = 0
+  while (offset < view.byteLength) {
+    const { bytesWritten } = await out.write(view, offset, view.byteLength - offset)
+    if (bytesWritten <= 0) throw new Error('short write while streaming blob to disk')
+    offset += bytesWritten
+  }
+}
 
 export interface StreamResponseToTempOptions {
   maxBytes: number
@@ -59,33 +68,42 @@ export async function streamResponseToTempFile(
       if (ab.byteLength > 0) {
         const view = new Uint8Array(ab)
         hasher.update(view)
-        await out.write(view)
+        await writeAllToHandle(out, view)
         written = view.byteLength
       }
     } else {
       const reader = res.body.getReader()
+      let completed = false
+      const checkAborted = (): void => {
+        if (signal?.aborted === true) {
+          throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
+        }
+      }
+      const onAbort = (): void => { void reader.cancel().catch(() => undefined) }
+      signal?.addEventListener('abort', onAbort, { once: true })
       try {
         for (;;) {
-          if (signal?.aborted === true) {
-            await reader.cancel().catch(() => undefined)
-            throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
-          }
+          checkAborted()
           const { done, value } = await reader.read()
-          if (done) break
+          checkAborted()
+          if (done) {
+            completed = true
+            break
+          }
           if (value === undefined || value.byteLength === 0) continue
           written += value.byteLength
           if (written > maxBytes) {
-            await reader.cancel().catch(() => undefined)
             throw createTooLargeError({ ...meta, sizeBytes: meta?.sizeBytes ?? written })
           }
           if (expectedSize !== undefined && written > expectedSize) {
-            await reader.cancel().catch(() => undefined)
             throw new Error('blob stream exceeded declared size')
           }
           hasher.update(value)
-          await out.write(value)
+          await writeAllToHandle(out, value)
         }
       } finally {
+        signal?.removeEventListener('abort', onAbort)
+        if (!completed) await reader.cancel().catch(() => undefined)
         reader.releaseLock()
       }
     }
@@ -129,25 +147,35 @@ export async function downloadBlobRangeToTempFile(
       }
       const reader = res.body.getReader()
       let received = 0
+      let completed = false
+      const checkAborted = (): void => {
+        if (signal?.aborted === true) {
+          throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
+        }
+      }
+      const onAbort = (): void => { void reader.cancel().catch(() => undefined) }
+      signal?.addEventListener('abort', onAbort, { once: true })
       try {
         for (;;) {
-          if (signal?.aborted === true) {
-            await reader.cancel().catch(() => undefined)
-            throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
-          }
+          checkAborted()
           const { done, value } = await reader.read()
-          if (done) break
+          checkAborted()
+          if (done) {
+            completed = true
+            break
+          }
           if (value === undefined || value.byteLength === 0) continue
           received += value.byteLength
           written += value.byteLength
           if (written > sizeBytes || written > MAX_PROTOCOL_FILE_BYTES) {
-            await reader.cancel().catch(() => undefined)
             throw new Error('blob stream exceeded declared size')
           }
           hasher.update(value)
-          await out.write(value)
+          await writeAllToHandle(out, value)
         }
       } finally {
+        signal?.removeEventListener('abort', onAbort)
+        if (!completed) await reader.cancel().catch(() => undefined)
         reader.releaseLock()
       }
       if (received !== expectedBytes) {

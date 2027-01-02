@@ -344,6 +344,7 @@ export function createKnowledgeRemoteService(
       if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > limitBytes) {
         throw new Error(`file exceeds limit of ${limitBytes} bytes`)
       }
+      const cleanRelPath = sync.normalizeSafeRelPath(relPath)
       const space = sync.getSnapshot().spaces.find(s => s.id === spaceId)
       if (space === undefined) {
         throw new Error('target knowledge space is unavailable')
@@ -361,11 +362,11 @@ export function createKnowledgeRemoteService(
         mkdirSync(uploadRoot, { recursive: true, mode: 0o700 })
         const effectiveSignal = mergeUploadSignal(abortController, signal)
         if (totalBytes > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
-          const knownFilePaths = await resolveKnownFilePathsForUpload(space, relPath, effectiveSignal)
-          const asSubmission = !canMaintainKnowledgePath(space, relPath, knownFilePaths)
+          const knownFilePaths = await resolveKnownFilePathsForUpload(space, cleanRelPath, effectiveSignal)
+          const asSubmission = !canMaintainKnowledgePath(space, cleanRelPath, knownFilePaths)
           streamingUploader = await sync.createStreamingUploader({
             spaceId,
-            relPath,
+            relPath: cleanRelPath,
             ...(title !== undefined ? { title } : {}),
             ...(note !== undefined ? { note } : {}),
             totalBytes,
@@ -385,7 +386,7 @@ export function createKnowledgeRemoteService(
         uploads.set(uploadId, {
           id: uploadId,
           spaceId,
-          relPath,
+          relPath: cleanRelPath,
           title,
           note,
           totalBytes,

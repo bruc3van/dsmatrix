@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -543,6 +543,101 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     assert.equal(doneFb.ok, true)
     assert.equal(singlePostHits, 2, 'remote streaming uploader must fall back to local temp + single POST on 404')
     assert.equal(singlePostLastBytes, nineMbBuf.length)
+
+    // ── Domain 3 Security: on-demand tamper self-heal, symlink defense, stream abort cleanup, traversal rejection ─
+    // 1. beginUpload rejects path traversal upfront without staging temp files
+    await assert.rejects(
+      () => host1.service.beginUpload(space.id, '../escape.txt', 'bad', undefined, 16),
+      /invalid document path/,
+      'beginUpload must reject path traversal relPath upfront',
+    )
+
+    // 2. On-demand cache same-length corruption must be detected and replaced on re-materialize (and keep 0o444 on POSIX)
+    const matBeforeTamper = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(matBeforeTamper.localPath).mode & 0o222, 0, 'materialized on-demand cache file must be read-only (0o444)')
+      chmodSync(matBeforeTamper.localPath, 0o644)
+    }
+    const tamperedSameSize = Buffer.alloc(largeBuf.length, 0x58)
+    writeFileSync(matBeforeTamper.localPath, tamperedSameSize)
+    const matAfterTamper = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')
+    assert.equal(
+      readFileSync(matAfterTamper.localPath).equals(largeBuf),
+      true,
+      'same-size tampered on-demand cache file must be replaced with verified server content',
+    )
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(matAfterTamper.localPath).mode & 0o222, 0, 'repaired on-demand cache file must restore read-only (0o444)')
+    }
+
+    // 3. Symlink defense on .on-demand/<spaceId> and .objects (POSIX)
+    if (process.platform !== 'win32') {
+      const symTarget = join(phaseDir, 'symlink-outside-target')
+      mkdirSync(symTarget, { recursive: true })
+      const symOnDemandSpaceDir = join(freshKb, '.on-demand', space.id.replace(/[^a-zA-Z0-9_-]/g, '_'))
+      chmodSync(matAfterTamper.localPath, 0o644)
+      rmSync(symOnDemandSpaceDir, { recursive: true, force: true })
+      symlinkSync(symTarget, symOnDemandSpaceDir, 'dir')
+      await assert.rejects(
+        () => hostFresh.service.materializeDocument(space.id, 'reports/large.txt'),
+        /symbolic link/,
+        'materializeDocument must refuse to write through a symlinked .on-demand space directory',
+      )
+      assert.equal(readdirSync(symTarget).length, 0, 'symlink target must remain untouched after rejected materializeDocument')
+      rmSync(symOnDemandSpaceDir, { force: true })
+
+      const symObjHome = join(phaseDir, 'sym-obj-home')
+      const symObjKb = join(symObjHome, 'knowledge')
+      const symObjDesired = join(symObjKb, '.desired-spaces.json')
+      mkdirSync(symObjKb, { recursive: true })
+      writeFileSync(symObjDesired, readFileSync(desiredFile))
+      symlinkSync(symTarget, join(symObjKb, '.objects'), 'dir')
+      const hostSymObj = await mountKnowledgeHostPlugin(hostMod, {
+        serverUrl: base,
+        kbToken,
+        knowledgeDir: symObjKb,
+        desiredFile: symObjDesired,
+        dshHome: symObjHome,
+        workspaceDir,
+        maxFileBytes: 20 * 1024 * 1024,
+      })
+      fibers.push(hostSymObj.fiber)
+      const symObjSnap = await hostSymObj.service.syncNow()
+      const symObjSpace = symObjSnap.spaces.find(s => s.id === space.id)
+      assert.equal(symObjSpace?.status, 'error', 'sync must fail when .objects is replaced with a symbolic link')
+      assert.match(String(symObjSpace?.lastError ?? ''), /symbolic link/i)
+      assert.equal(readdirSync(symTarget).length, 0, '.objects symlink target must remain untouched')
+    }
+
+    // 4. Clean stream abort cleanup in streamResponseToTempFile (no leaked temp file or hanging read)
+    const { streamResponseToTempFile } = await import('../../../packages/knowledge-plugin/src/host/stream-download.ts')
+    let serverStreamClosed = false
+    const stalledServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.write(Buffer.alloc(4096, 0x61))
+      res.on('close', () => { serverStreamClosed = true })
+    })
+    await new Promise(resolve => stalledServer.listen(0, '127.0.0.1', resolve))
+    try {
+      const stalledUrl = `http://127.0.0.1:${stalledServer.address().port}/slow`
+      const abortTmpPath = join(phaseDir, 'aborted-stream.tmp')
+      const abortCtrl2 = new AbortController()
+      const stalledRes = await fetch(stalledUrl)
+      setTimeout(() => abortCtrl2.abort(new Error('user_cancelled_stream')), 40)
+      await assert.rejects(
+        () => streamResponseToTempFile(stalledRes, abortTmpPath, { maxBytes: 1024 * 1024, signal: abortCtrl2.signal }),
+        /user_cancelled_stream|aborted/i,
+      )
+      assert.equal(existsSync(abortTmpPath), false, 'aborted streamResponseToTempFile must delete temp file')
+      const closeDeadline = Date.now() + 2000
+      while (!serverStreamClosed && Date.now() < closeDeadline) {
+        await new Promise(r => setTimeout(r, 20))
+      }
+      assert.equal(serverStreamClosed, true, 'aborting streamResponseToTempFile must cancel underlying HTTP stream')
+    } finally {
+      stalledServer.closeAllConnections?.()
+      await new Promise(resolve => stalledServer.close(resolve))
+    }
 
     console.log('✓ delivery-limits-and-tools phase passed')
   } finally {

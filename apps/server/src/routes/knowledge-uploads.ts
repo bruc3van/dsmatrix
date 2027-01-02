@@ -276,29 +276,33 @@ export function registerKnowledgeUploadRoutes(
       completeSha256,
     )
     if (result.targetKind === 'submission') {
-      await store.audit({
-        actorType: 'user',
-        actorId: person.id,
-        action: 'kb.submission.created',
-        target: result.submission.id,
-        detail: { spaceId: result.submission.space_id, relPath: result.submission.rel_path, sizeBytes: result.sizeBytes, chunked: true },
-      })
+      if (result.replayed !== true) {
+        await store.audit({
+          actorType: 'user',
+          actorId: person.id,
+          action: 'kb.submission.created',
+          target: result.submission.id,
+          detail: { spaceId: result.submission.space_id, relPath: result.submission.rel_path, sizeBytes: result.sizeBytes, chunked: true },
+        })
+      }
       sendJson(ctx.res, 201, formatSubmissionCreated(result.submission))
       return
     }
-    await store.audit({
-      actorType: 'user',
-      actorId: person.id,
-      action: result.created ? 'kb.document.uploaded' : 'kb.document.updated',
-      target: result.document.id,
-      detail: {
-        spaceId: result.document.space_id,
-        relPath: result.document.rel_path,
-        version: Number(result.document.current_version),
-        sizeBytes: result.sizeBytes,
-        chunked: true,
-      },
-    })
+    if (result.replayed !== true) {
+      await store.audit({
+        actorType: 'user',
+        actorId: person.id,
+        action: result.created ? 'kb.document.uploaded' : 'kb.document.updated',
+        target: result.document.id,
+        detail: {
+          spaceId: result.document.space_id,
+          relPath: result.document.rel_path,
+          version: Number(result.document.current_version),
+          sizeBytes: result.sizeBytes,
+          chunked: true,
+        },
+      })
+    }
     sendJson(ctx.res, result.created ? 201 : 200, formatDocAdmin(result.document))
   })
 
@@ -340,7 +344,7 @@ export function registerKnowledgeUploadRoutes(
 
     const result = await knowledgeStore.initChunkedUpload({
       actor: { actorType: 'admin', userId: me.id },
-      ...(caps.consoleScope === 'full'
+      ...(caps.canManageKbGlobal
         ? { allowTenantCasInstant: true }
         : (me.person !== undefined ? { person: me.person } : {})),
       targetKind: 'document',
@@ -422,19 +426,21 @@ export function registerKnowledgeUploadRoutes(
       completeSha256,
     )
     if (result.targetKind === 'document') {
-      await store.audit({
-        actorType: 'admin',
-        actorId: me.id,
-        action: result.created ? 'kb.document.uploaded' : 'kb.document.updated',
-        target: result.document.id,
-        detail: {
-          spaceId: result.document.space_id,
-          relPath: result.document.rel_path,
-          version: Number(result.document.current_version),
-          sizeBytes: result.sizeBytes,
-          chunked: true,
-        },
-      })
+      if (result.replayed !== true) {
+        await store.audit({
+          actorType: 'admin',
+          actorId: me.id,
+          action: result.created ? 'kb.document.uploaded' : 'kb.document.updated',
+          target: result.document.id,
+          detail: {
+            spaceId: result.document.space_id,
+            relPath: result.document.rel_path,
+            version: Number(result.document.current_version),
+            sizeBytes: result.sizeBytes,
+            chunked: true,
+          },
+        })
+      }
       sendJson(ctx.res, result.created ? 201 : 200, formatDocAdmin(result.document))
       return
     }

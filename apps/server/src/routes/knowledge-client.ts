@@ -354,7 +354,9 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
     const docId = ctx.params['docId'] ?? ''
     const body = await readJsonObject(ctx.req)
     const existing = await knowledgeStore.getDocument(docId)
-    if (existing === undefined || existing.document.space_id !== spaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (existing === undefined || existing.document.deleted_at !== null || existing.document.space_id !== spaceId) {
+      throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    }
     const rawTargetSpaceId = body['targetSpaceId']
     if (rawTargetSpaceId !== undefined && (typeof rawTargetSpaceId !== 'string' || rawTargetSpaceId.trim() === '')) {
       throw new HttpError(400, 'invalid_kb_space', 'targetSpaceId must be a non-empty string')
@@ -376,6 +378,7 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
     const { document, moved } = await knowledgeStore.updateDocument({
       docId,
       spaceId,
+      expectedRelPathLower: existing.document.rel_path_lower,
       ...(crossSpace ? { targetSpaceId } : {}),
       ...(body['relPath'] !== undefined ? { relPath: body['relPath'] } : {}),
       ...(body['title'] !== undefined ? { title: body['title'] } : {}),
@@ -404,7 +407,9 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
     const spaceId = ctx.params['spaceId'] ?? ''
     const docId = ctx.params['docId'] ?? ''
     const existing = await knowledgeStore.getDocument(docId)
-    if (existing === undefined || existing.document.space_id !== spaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (existing === undefined || existing.document.deleted_at !== null || existing.document.space_id !== spaceId) {
+      throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    }
     try {
       await knowledgeStore.assertPathPermission(person, spaceId, existing.document.rel_path, 'maintain')
     } catch (error) {
@@ -417,7 +422,10 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
       docId,
       spaceId,
       expectedVersion,
-      expectedRevision !== undefined ? { expectedRevision } : undefined,
+      {
+        expectedRelPathLower: existing.document.rel_path_lower,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      },
     )
     await store.audit({
       actorType: 'user',

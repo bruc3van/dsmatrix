@@ -1,11 +1,11 @@
 import { isSafeDirectOpenExtension, type KnowledgeDocumentDownload, type KnowledgeDocumentItem, type KnowledgeDocumentPreview, type KnowledgeEntryItem, type KnowledgeSpaceState, type KnowledgeSpaceTree, type KnowledgeStagedSubmissionFile, normalizePosixPath } from '../shared/types.ts'
-import { makeReadOnly, makeWritableAndRemove, removeSymlinkOrJunction, renameWithRetry, sha256File } from './fs-store.ts'
+import { ensureSafeParentDirectories, makeReadOnly, makeWritableAndRemove, removeSymlinkOrJunction, renameWithRetry, sha256File } from './fs-store.ts'
 import { downloadBlobRangeToTempFile, MAX_PROTOCOL_FILE_BYTES, streamResponseToTempFile } from './stream-download.ts'
 import { LEGACY_FALLBACK_IMAGE_MAX_BYTES, LEGACY_FALLBACK_PDF_MAX_BYTES, previewLargeTextPrefix, stripTrailingIncompleteUtf8, tryPreviewBinaryViaTicket } from './tickets-and-materialize.ts'
 import { abortReasonError, createTooLargeError, decodeHeaderValue, DOWNLOAD_RPC_MAX_BYTES, extractErrorMessage, FETCH_BLOB_TIMEOUT_MS, isAbortError, isBinaryDocument, isInsideDir, isValidSha256, isValidSlug, JSON_META_MAX_BYTES, type KnowledgeOnDemandDocument, type KnowledgeServerSearchHit, matchesImageMagic, matchesPdfMagic, normalizeFolderList, type OnDemandFetchResult, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_IMAGE_MIMES, PREVIEW_PDF_MAX_BYTES, PREVIEW_TEXT_EXTS, PREVIEW_TEXT_MAX_BYTES, type PreviewErrorMeta, readBinaryCapped, readJsonCapped, type SyncEngineHost, waitWithAbort } from './sync-types.ts'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, realpathSync } from 'node:fs'
-import { chmod, lstat, mkdir, rm } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { chmod, lstat, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 function decodePagedUtf8Slice(
@@ -416,7 +416,7 @@ function decodePagedUtf8Slice(
           ctx.unpinOnDemandPath(cachedPath)
         }
 
-        await mkdir(safeSpaceDir, { recursive: true, mode: 0o700 })
+        ensureSafeParentDirectories(ctx.onDemandCacheDir, cachedPath, true)
         const dlTmp = `${cachedPath}.${randomBytes(4).toString('hex')}.tmp`
         try {
           await downloadBlobRangeToTempFile(ctx, entry.sha256, entry.sizeBytes, dlTmp, disposeSignal)
@@ -434,19 +434,28 @@ function decodePagedUtf8Slice(
             await makeWritableAndRemove(dlTmp).catch(() => undefined)
             return
           }
-          await mkdir(safeSpaceDir, { recursive: true, mode: 0o700 })
+          ensureSafeParentDirectories(ctx.onDemandCacheDir, cachedPath, true)
           await ctx.pruneOnDemandCache(entry.sizeBytes)
           const curInfo = await lstat(cachedPath).catch(() => undefined)
-          const validExisting = curInfo !== undefined && !curInfo.isSymbolicLink() && curInfo.isFile() && curInfo.size === entry.sizeBytes
-          if (validExisting) {
-            ctx.touchOnDemandCachePath(cachedPath)
-            await makeWritableAndRemove(dlTmp).catch(() => undefined)
-            return
+          if (curInfo !== undefined && !curInfo.isSymbolicLink() && curInfo.isFile() && curInfo.size === entry.sizeBytes) {
+            const existingDigest = await sha256File(cachedPath).catch(() => '')
+            if (existingDigest === entry.sha256) {
+              await makeReadOnly(cachedPath)
+              ctx.touchOnDemandCachePath(cachedPath)
+              await makeWritableAndRemove(dlTmp).catch(() => undefined)
+              return
+            }
           }
           if (curInfo?.isSymbolicLink()) {
             await removeSymlinkOrJunction(cachedPath).catch(() => undefined)
+          } else if (curInfo?.isDirectory()) {
+            await makeWritableAndRemove(dlTmp).catch(() => undefined)
+            throw new Error('on-demand cache path is a directory')
           } else if (curInfo !== undefined && process.platform === 'win32') {
             await chmod(cachedPath, 0o644).catch(() => undefined)
+          }
+          if (process.platform !== 'win32') {
+            await makeReadOnly(dlTmp)
           }
           try {
             await renameWithRetry(dlTmp, cachedPath)
@@ -454,7 +463,9 @@ function decodePagedUtf8Slice(
             await makeWritableAndRemove(dlTmp).catch(() => undefined)
             throw error
           }
-          await makeReadOnly(cachedPath)
+          if (process.platform === 'win32') {
+            await makeReadOnly(cachedPath)
+          }
           ctx.touchOnDemandCachePath(cachedPath)
         })
         ctx.onDemandWriteChain = writeOp.catch(() => undefined)
@@ -933,12 +944,17 @@ function decodePagedUtf8Slice(
       : sanitizedRaw.slice(0, 120)
     const safeDirectOpen = isSafeDirectOpenExtension(baseFileName) && isSafeDirectOpenExtension(rawFileName)
     const safeFileName = safeDirectOpen ? baseFileName : `${baseFileName}.download`
-    mkdirSync(ctx.reviewCacheDir, { recursive: true, mode: 0o700 })
     const safeId = submissionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)
     const stagedPath = join(ctx.reviewCacheDir, `${safeId}-${safeFileName}`)
     if (!isInsideDir(ctx.reviewCacheDir, stagedPath)) {
       await ctx.cancelBody(res)
       throw new Error('invalid submission filename')
+    }
+    try {
+      ensureSafeParentDirectories(ctx.reviewCacheDir, stagedPath, true)
+    } catch (error) {
+      await ctx.cancelBody(res)
+      throw error
     }
     const existing = await lstat(stagedPath).catch(() => undefined)
     if (existing !== undefined) {

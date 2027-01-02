@@ -350,6 +350,7 @@ export function createKnowledgeDocumentOps(
     summary?: unknown
     expectedVersion?: number
     expectedRevision?: number
+    expectedRelPathLower?: string
     actorId: string
   }): Promise<{ document: KbDocumentRow; moved: boolean }> {
     const now = Date.now()
@@ -387,6 +388,9 @@ export function createKnowledgeDocumentOps(
         ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
         ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
       })
+      if (input.expectedRelPathLower !== undefined && existing.rel_path_lower !== input.expectedRelPathLower) {
+        throw new HttpError(409, 'kb_version_conflict', 'document moved or path changed')
+      }
       const nextPath = input.relPath === undefined ? { relPath: existing.rel_path, relPathLower: existing.rel_path_lower } : normalizeRelPath(input.relPath)
       const pathMoved = nextPath.relPathLower !== existing.rel_path_lower
       const moved = crossSpace || pathMoved
@@ -519,7 +523,7 @@ export function createKnowledgeDocumentOps(
     docId: string,
     spaceId?: string,
     expectedVersion?: number,
-    options?: { expectedSpaceId?: string; expectedRevision?: number },
+    options?: { expectedSpaceId?: string; expectedRevision?: number; expectedRelPathLower?: string },
   ): Promise<KbDocumentRow> {
     const now = Date.now()
     const result = await db.transaction(async (tx) => {
@@ -548,6 +552,9 @@ export function createKnowledgeDocumentOps(
         ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
       })
+      if (options?.expectedRelPathLower !== undefined && existing.rel_path_lower !== options.expectedRelPathLower) {
+        throw new HttpError(409, 'kb_version_conflict', 'document moved or path changed')
+      }
       const nextRev = await nextSpaceRevision(tx, existing.space_id)
       await tx.run(
         'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2, doc_revision = doc_revision + 1 WHERE tenant_id = $3 AND id = $4',
@@ -574,7 +581,7 @@ export function createKnowledgeDocumentOps(
     expectedVersion: number | undefined,
     actorId: string,
     spaceId?: string,
-    options?: { expectedSpaceId?: string; expectedRevision?: number },
+    options?: { expectedSpaceId?: string; expectedRevision?: number; expectedRelPathLower?: string },
   ): Promise<KbDocumentRow> {
     const preDoc = await db.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
     const preSnapshot = preDoc === undefined
@@ -615,6 +622,9 @@ export function createKnowledgeDocumentOps(
         ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
       })
+      if (options?.expectedRelPathLower !== undefined && existing.rel_path_lower !== options.expectedRelPathLower) {
+        throw new HttpError(409, 'kb_version_conflict', 'document moved or path changed')
+      }
       const snapshot = await tx.get<KbDocumentVersionRow>(
         'SELECT * FROM kb_document_versions WHERE tenant_id = $1 AND document_id = $2 AND version = $3',
         [tenantId, docId, targetVersion],

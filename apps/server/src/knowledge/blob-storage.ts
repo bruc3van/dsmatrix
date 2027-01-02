@@ -199,17 +199,32 @@ export function createKnowledgeBlobOps(base: KnowledgeBaseContext, core: Knowled
       checks: Array<{ remaining: number; status: number; code: string; message: string }>
     }> => {
       const limits = await tenantLimits()
+      const now = Date.now()
       const effectiveFileMax = options?.maxBytes !== undefined ? Math.min(limits.maxFileBytes, options.maxBytes) : limits.maxFileBytes
-      const [physical, volume] = await Promise.all([physicalUsedBytes(), storage.statVolume()])
-      const tenantRemaining = Math.max(0, limits.quotaBytes - physical.used - reserveState.inFlightTenantBytes)
+      const [physical, activeChunkedTenantRow, volume] = await Promise.all([
+        physicalUsedBytes(),
+        db.get<{ total: number }>(
+          "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND status IN ('uploading', 'completing') AND expires_at > $2",
+          [tenantId, now],
+        ),
+        storage.statVolume(),
+      ])
+      const activeChunkedTenantBytes = Number(activeChunkedTenantRow?.total ?? 0)
+      const tenantRemaining = Math.max(0, limits.quotaBytes - physical.used - activeChunkedTenantBytes - reserveState.inFlightTenantBytes)
       let spaceRemaining: number | undefined
       if (reservedSpaceId !== undefined) {
         const space = await assertSpaceActiveForWrite(db, reservedSpaceId)
         if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
-          const usage = await db.get<{ total: number }>(
-            'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
-            [tenantId, reservedSpaceId],
-          )
+          const [usage, activeChunkedSpaceRow] = await Promise.all([
+            db.get<{ total: number }>(
+              'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+              [tenantId, reservedSpaceId],
+            ),
+            db.get<{ total: number }>(
+              "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND space_id = $2 AND target_kind = 'document' AND status IN ('uploading', 'completing') AND expires_at > $3",
+              [tenantId, reservedSpaceId, now],
+            ),
+          ])
           let baseUsed = Number(usage?.total ?? 0)
           if (isInitial && options?.relPath !== undefined) {
             const normalized = normalizeRelPath(options.relPath)
@@ -226,13 +241,13 @@ export function createKnowledgeBlobOps(base: KnowledgeBaseContext, core: Knowled
             }
           }
           baseUsed = Math.max(0, baseUsed - existingDocCreditBytes)
-          const spaceInFlight = inFlightSpaceBytes.get(reservedSpaceId) ?? 0
+          const spaceInFlight = Number(activeChunkedSpaceRow?.total ?? 0) + (inFlightSpaceBytes.get(reservedSpaceId) ?? 0)
           spaceRemaining = Math.max(0, Number(space.quota_bytes) - baseUsed - spaceInFlight)
         }
       }
       let submissionUserRemaining: number | undefined
       if (subUserId !== undefined) {
-        const [userStats, tenantStats] = await Promise.all([
+        const [userStats, tenantStats, activeUserSubRow, activeTenantSubRow] = await Promise.all([
           db.get<{ cnt: number; total: number }>(
             "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
             [tenantId, subUserId],
@@ -241,12 +256,20 @@ export function createKnowledgeBlobOps(base: KnowledgeBaseContext, core: Knowled
             "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
             [tenantId],
           ),
+          db.get<{ cnt: number; total: number }>(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
+            [tenantId, subUserId, now],
+          ),
+          db.get<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $2",
+            [tenantId, now],
+          ),
         ])
-        const inflightUserCnt = inFlightUserSubmissionCount.get(subUserId) ?? 0
-        const inflightUserBytes = inFlightUserSubmissionBytes.get(subUserId) ?? 0
+        const inflightUserCnt = (inFlightUserSubmissionCount.get(subUserId) ?? 0) + Number(activeUserSubRow?.cnt ?? 0)
+        const inflightUserBytes = (inFlightUserSubmissionBytes.get(subUserId) ?? 0) + Number(activeUserSubRow?.total ?? 0)
         const totalUserCnt = Number(userStats?.cnt ?? 0) + inflightUserCnt
         const totalUserBytes = Number(userStats?.total ?? 0) + inflightUserBytes
-        const totalTenantCnt = Number(tenantStats?.cnt ?? 0) + reserveState.inFlightSubmissionCount
+        const totalTenantCnt = Number(tenantStats?.cnt ?? 0) + reserveState.inFlightSubmissionCount + Number(activeTenantSubRow?.cnt ?? 0)
         const maxPendingUserBytes = effectiveSubmissionUserPendingBytesMax(limits.maxFileBytes)
         if (isInitial) {
           if (totalUserCnt >= SUBMISSION_USER_PENDING_MAX || totalUserBytes >= maxPendingUserBytes) {
@@ -261,7 +284,7 @@ export function createKnowledgeBlobOps(base: KnowledgeBaseContext, core: Knowled
       let volumeAvailable: number | undefined
       if (volume !== undefined && volume.totalBytes > 0) {
         const minFree = Math.min(MIN_VOLUME_FREE_BYTES, Math.floor(volume.totalBytes * 0.05))
-        volumeAvailable = Math.max(0, volume.freeBytes - reserveState.inFlightTenantBytes - minFree)
+        volumeAvailable = Math.max(0, volume.freeBytes - activeChunkedTenantBytes - reserveState.inFlightTenantBytes - minFree)
       }
       const fileRemaining = Math.max(0, effectiveFileMax - reservedTotal)
       const checks: Array<{ remaining: number; status: number; code: string; message: string }> = [

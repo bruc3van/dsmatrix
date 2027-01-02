@@ -382,7 +382,7 @@ export function registerKnowledgeAdminRoutes(router: Router, app: AppContext, kb
       body['fromPrefix'],
       body['toPrefix'],
       me.id,
-      { ...(crossSpace ? { targetSpaceId } : {}), allowCrossSpaceProfileRewrite: caps.consoleScope === 'full' },
+      { ...(crossSpace ? { targetSpaceId } : {}), allowCrossSpaceProfileRewrite: caps.canManageSystem && caps.canManageKbGlobal },
     )
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.folder.renamed', target: spaceId, detail: result })
     if (result.updatedProfileIds.length > 0) {

@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict'
 import { createHook } from 'node:async_hooks'
-import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
+import { API, PROTOCOL_VERSION, verifyDocument } from '@dsmatrix/protocol'
 import { createApp } from '../../../apps/server/src/app.ts'
 import { loadConfig } from '../../../apps/server/src/config.ts'
 import { createSealer } from '../../../apps/server/src/crypto.ts'
 import { openDb } from '../../../apps/server/src/db.ts'
 import { createKnowledgeStore } from '../../../apps/server/src/knowledge-store.ts'
 import { MIGRATIONS_POST44 } from '../../../apps/server/src/migrations-post44.ts'
-import { secret } from './harness.mjs'
+import { enrollDevice, secret } from './harness.mjs'
 
 export async function runReviewRc14KnowledgeRegressions() {
   const work = mkdtempSync(join(tmpdir(), 'dsmatrix-rc14-kb-'))
@@ -175,6 +176,262 @@ export async function runReviewRc14KnowledgeRegressions() {
     }
 
     console.log('✓ Review rc.14 knowledge-server regressions (03, 06, 11, 12, 13 + blind-review #1, #5) verified')
+
+    // ── Domain 3 Security & Concurrency Regressions ──────────────────────
+    const base = await app.listen()
+    config.publicUrl = base
+    const loginAs = async (email) => {
+      const res = await fetch(base + '/admin/api/login/dev', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email }),
+      })
+      assert.equal(res.status, 200, `dev login for ${email} failed (${res.status})`)
+      return res.headers.get('set-cookie').split(';')[0]
+    }
+    const callWithCookie = async (cookie, method, path, body, extraHeaders = {}) => {
+      const isBuf = Buffer.isBuffer(body)
+      const res = await fetch(base + path, {
+        method,
+        headers: {
+          cookie,
+          ...(isBuf ? { 'content-type': 'application/octet-stream' } : body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...extraHeaders,
+        },
+        ...(body !== undefined ? { body: isBuf ? body : JSON.stringify(body) } : {}),
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+
+    // 1. Cross-protocol quota reservation: active chunked upload blocks concurrent direct upload past space quota,
+    //    and active chunked submission sessions count toward SUBMISSION_USER_PENDING_MAX (10).
+    const crossQuotaSpace = await kb.createSpace({ slug: 'cross-quota-d3', name: 'Cross Quota Space', quotaBytes: 1024 * 1024, allowContributions: true }, admin.id, { autoGrantManagerUserId: admin.id })
+    const heldSession = await kb.initChunkedUpload({
+      spaceId: crossQuotaSpace.id,
+      targetKind: 'document',
+      actor,
+      relPath: 'held/part.bin',
+      totalBytes: 700 * 1024,
+    })
+    assert.equal(heldSession.instant, false)
+    const directOverflow = Readable.from([Buffer.alloc(500 * 1024, 0x41)])
+    Object.assign(directOverflow, { headers: { 'content-length': String(500 * 1024) } })
+    await assert.rejects(
+      () => kb.stageStreamToTemp(directOverflow, { spaceId: crossQuotaSpace.id, relPath: 'direct/overflow.bin' }),
+      (err) => err?.code === 'kb_space_quota_exceeded',
+      'direct upload must count active chunked upload sessions toward space quota',
+    )
+    await kb.abortChunkedUpload(heldSession.uploadId, actor)
+
+    const subMember = await app.store.createUser({ name: 'SubMember', email: 'sub-member@d3.test', role: 'member' })
+    await kb.replacePermissions(crossQuotaSpace.id, [
+      { targetType: 'user', targetId: admin.id, permission: 'manage' },
+      { targetType: 'user', targetId: subMember.id, permission: 'read' },
+    ], admin.id)
+    const subActor = { actorType: 'user', userId: subMember.id }
+    const createdSubUploads = []
+    for (let i = 0; i < 10; i += 1) {
+      const initSub = await kb.initChunkedUpload({
+        spaceId: crossQuotaSpace.id,
+        targetKind: 'submission',
+        actor: subActor,
+        person: subMember,
+        relPath: `contrib/s-${i}.txt`,
+        totalBytes: 128,
+      })
+      assert.equal(initSub.instant, false)
+      createdSubUploads.push(initSub.uploadId)
+    }
+    await assert.rejects(
+      () => kb.initChunkedUpload({
+        spaceId: crossQuotaSpace.id,
+        targetKind: 'submission',
+        actor: subActor,
+        person: subMember,
+        relPath: 'contrib/s-overflow.txt',
+        totalBytes: 128,
+      }),
+      (err) => err?.code === 'kb_submission_limit',
+      '11th concurrent chunked submission session must be rejected with kb_submission_limit',
+    )
+    const directSubStream = Readable.from([Buffer.alloc(128, 0x42)])
+    Object.assign(directSubStream, { headers: { 'content-length': '128' } })
+    await assert.rejects(
+      () => kb.stageStreamToTemp(directSubStream, { spaceId: crossQuotaSpace.id, relPath: 'contrib/direct-overflow.txt', submissionUserId: subMember.id }),
+      (err) => err?.code === 'kb_submission_limit',
+      'direct submission upload must count active chunked submission sessions toward pending limit',
+    )
+    for (const uid of createdSubUploads) {
+      await kb.abortChunkedUpload(uid, subActor)
+    }
+
+    // 2. Late part upload racing with abortChunkedUpload must not leave an orphaned .uploads/<id> directory.
+    const orphanRaceInit = await kb.initChunkedUpload({
+      spaceId: space.id,
+      targetKind: 'document',
+      actor,
+      relPath: 'race/orphan-dir.txt',
+      totalBytes: 64,
+    })
+    assert.equal(orphanRaceInit.instant, false)
+    const slowPartStream = new Readable({ read() {} })
+    Object.assign(slowPartStream, { headers: { 'content-length': '64' } })
+    const partPromise = kb.uploadChunkedPart(orphanRaceInit.uploadId, actor, 0, slowPartStream)
+    await new Promise(r => setTimeout(r, 20))
+    await kb.abortChunkedUpload(orphanRaceInit.uploadId, actor)
+    slowPartStream.push(Buffer.alloc(64, 0x55))
+    slowPartStream.push(null)
+    await assert.rejects(() => partPromise, (err) => err?.code === 'kb_upload_closed')
+    assert.equal(
+      existsSync(join(work, 'kb', tenantId, '.uploads', orphanRaceInit.uploadId)),
+      false,
+      'late part upload after abort must not leave an orphaned .uploads/<uploadId> directory',
+    )
+
+    // 3. Ticket version & space binding: overwriting or moving a document invalidates previously issued tickets (409 kb_ticket_stale).
+    const ticketUser = await app.store.createUser({ name: 'TicketUser', email: 'ticket-user@d3.test', role: 'member' })
+    const ticketSpaceA = await kb.createSpace({ slug: 'ticket-a-d3', name: 'Ticket Space A' }, admin.id, { autoGrantManagerUserId: admin.id })
+    const ticketSpaceB = await kb.createSpace({ slug: 'ticket-b-d3', name: 'Ticket Space B' }, admin.id, { autoGrantManagerUserId: admin.id })
+    await kb.replacePermissions(ticketSpaceA.id, [
+      { targetType: 'user', targetId: admin.id, permission: 'manage' },
+      { targetType: 'user', targetId: ticketUser.id, permission: 'maintain' },
+    ], admin.id)
+    await kb.replacePermissions(ticketSpaceB.id, [
+      { targetType: 'user', targetId: admin.id, permission: 'manage' },
+      { targetType: 'user', targetId: ticketUser.id, permission: 'maintain' },
+    ], admin.id)
+    const keys = (await callWithCookie(await loginAs((await app.store.createUser({ name: 'BootAdmin', email: 'boot-admin@d3.test', role: 'admin' })).email), 'GET', '/admin/api/enrollment')).body.keys
+    const devTicketUser = await enrollDevice(base, 'ticket-user@d3.test', PROTOCOL_VERSION)
+    const verifiedTicketUser = verifyDocument(await (await devTicketUser.signedFetch('GET', API.desiredState)).json(), keys)
+    assert.equal(verifiedTicketUser.ok, true)
+    const ticketUserKbToken = verifiedTicketUser.value.credentials?.DSMATRIX_KB_TOKEN
+    assert.ok(typeof ticketUserKbToken === 'string')
+
+    const v1Up = await stageUpload('tickets/secret.txt', 'REDACTED_V1_SECRET', { spaceId: ticketSpaceA.id })
+    const v1Doc = (await kb.completeChunkedUpload(v1Up, actor)).document
+    const t1Res = await fetch(base + `${API.knowledgeDocuments}/${encodeURIComponent(v1Doc.id)}/ticket`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'download' }),
+    })
+    assert.equal(t1Res.status, 200)
+    const t1 = await t1Res.json()
+    assert.equal((await fetch(base + t1.url)).status, 200)
+
+    const v2Up = await stageUpload('tickets/secret.txt', 'CLEAN_V2_BODY', { spaceId: ticketSpaceA.id })
+    await kb.completeChunkedUpload(v2Up, actor)
+    const staleAfterOverwrite = await fetch(base + t1.url)
+    assert.equal(staleAfterOverwrite.status, 409, 'ticket issued for v1 must be rejected with 409 after v2 overwrites document')
+    assert.equal((await staleAfterOverwrite.json()).error, 'kb_ticket_stale')
+
+    const t2Res = await fetch(base + `${API.knowledgeDocuments}/${encodeURIComponent(v1Doc.id)}/ticket`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'download' }),
+    })
+    assert.equal(t2Res.status, 200)
+    const t2 = await t2Res.json()
+    await kb.updateDocument({ docId: v1Doc.id, spaceId: ticketSpaceA.id, targetSpaceId: ticketSpaceB.id, relPath: 'moved/secret.txt', actorId: admin.id })
+    const staleAfterMove = await fetch(base + t2.url)
+    assert.equal(staleAfterMove.status, 409, 'ticket issued for Space A must be rejected with 409 after cross-space move to Space B')
+    assert.equal((await staleAfterMove.json()).error, 'kb_ticket_stale')
+
+    // 4. Idempotent complete retry MUST re-verify caller permission (revoked user gets 403) and must not emit duplicate audit entries.
+    const idemPayload = Buffer.from('Idempotent permission check payload')
+    const idemInitRes = await fetch(base + API.knowledgeUploads, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ spaceId: ticketSpaceA.id, relPath: 'idem/perm.txt', totalBytes: idemPayload.length }),
+    })
+    assert.equal(idemInitRes.status, 201)
+    const idemInit = await idemInitRes.json()
+    assert.equal((await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(idemInit.uploadId)}/parts/0`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/octet-stream' },
+      body: idemPayload,
+    })).status, 200)
+    const auditBefore = Number((await db.get("SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = $1 AND action = 'kb.document.uploaded'", [tenantId]))?.n ?? 0)
+    const comp1 = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(idemInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(comp1.status, 201)
+    const comp2 = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(idemInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(comp2.status, 201)
+    const auditAfter = Number((await db.get("SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = $1 AND action = 'kb.document.uploaded'", [tenantId]))?.n ?? 0)
+    assert.equal(auditAfter - auditBefore, 1, 'idempotent complete retry must not emit duplicate upload audit entries')
+
+    await kb.replacePermissions(ticketSpaceA.id, [{ targetType: 'user', targetId: admin.id, permission: 'manage' }], admin.id)
+    const compAfterRevoke = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(idemInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + ticketUserKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(compAfterRevoke.status, 403, 'idempotent complete retry must fail with 403 after permission revocation')
+
+    // 5. Cross-folder TOCTOU guard: expectedRelPathLower rejects stale path updates/deletes with 409.
+    const toctouUp = await stageUpload('folder-a/doc.txt', 'toctou body', { spaceId: ticketSpaceA.id })
+    const toctouDoc = (await kb.completeChunkedUpload(toctouUp, actor)).document
+    await kb.updateDocument({ docId: toctouDoc.id, spaceId: ticketSpaceA.id, relPath: 'folder-b/doc.txt', actorId: admin.id })
+    await assert.rejects(
+      () => kb.updateDocument({ docId: toctouDoc.id, spaceId: ticketSpaceA.id, expectedRelPathLower: 'folder-a/doc.txt', title: 'Stale', actorId: admin.id }),
+      (err) => err?.code === 'kb_version_conflict',
+      'updateDocument with stale expectedRelPathLower must fail with 409 kb_version_conflict',
+    )
+    await assert.rejects(
+      () => kb.deleteDocument(toctouDoc.id, ticketSpaceA.id, undefined, { expectedRelPathLower: 'folder-a/doc.txt' }),
+      (err) => err?.code === 'kb_version_conflict',
+      'deleteDocument with stale expectedRelPathLower must fail with 409 kb_version_conflict',
+    )
+
+    // 6. Three-admin mode legacy admin MUST NOT bypass cross-space CAS instant-upload check or profile rewrite guard.
+    const legacyAdmin = await app.store.createUser({ name: 'LegacyAdmin', email: 'legacy-admin@d3.test', role: 'admin' })
+    await app.store.createUser({ name: 'SysAdmin', email: 'sysadmin@d3.test', role: 'sysadmin' })
+    await app.store.createUser({ name: 'SecAdmin', email: 'secadmin@d3.test', role: 'secadmin' })
+    await app.store.createUser({ name: 'Auditor', email: 'auditor@d3.test', role: 'auditor' })
+    const threeSpaceOwned = await kb.createSpace({ slug: 'three-owned-d3', name: 'Three Owned' }, admin.id, { autoGrantManagerUserId: legacyAdmin.id })
+    const threeSpaceTarget = await kb.createSpace({ slug: 'three-target-d3', name: 'Three Target' }, admin.id, { autoGrantManagerUserId: legacyAdmin.id })
+    const threeSpaceSecret = await kb.createSpace({ slug: 'three-secret-d3', name: 'Three Secret' }, admin.id, { autoGrantManagerUserId: admin.id })
+    const threeSecretBuf = Buffer.from('THREE_ADMIN_CONFIDENTIAL_BLOB_' + randomBytes(16).toString('hex'))
+    const threeSecretSha = createHash('sha256').update(threeSecretBuf).digest('hex')
+    const secUp = await stageUpload('confidential/plan.txt', threeSecretBuf, { spaceId: threeSpaceSecret.id })
+    await kb.completeChunkedUpload(secUp, actor)
+    const linkedUp = await stageUpload('linked-dir/doc.txt', 'profile linked doc', { spaceId: threeSpaceOwned.id })
+    await kb.completeChunkedUpload(linkedUp, actor)
+    const sysCookie = await loginAs('sysadmin@d3.test')
+    const profCreate = await callWithCookie(sysCookie, 'POST', '/admin/api/profiles', {
+      name: 'ThreeAdminLinkedProfile',
+      spec: { knowledgeLibrary: [{ spaceId: threeSpaceOwned.id, pathPrefix: 'linked-dir' }] },
+    })
+    assert.ok(profCreate.status === 200 || profCreate.status === 201)
+    await db.run('UPDATE tenants SET three_admin_mode = 1 WHERE id = $1', [tenantId])
+    app.store.invalidateCache()
+
+    const legacyCookie = await loginAs('legacy-admin@d3.test')
+    const legacyProbe = await callWithCookie(legacyCookie, 'POST', '/admin/api/kb/uploads', {
+      spaceId: threeSpaceOwned.id,
+      relPath: 'probe/cloned.txt',
+      totalBytes: threeSecretBuf.length,
+      expectedSha256: threeSecretSha,
+    })
+    assert.equal(legacyProbe.status, 201)
+    assert.equal(legacyProbe.body.instant, false, 'legacy admin in three-admin mode must not get cross-space CAS instant-upload hit')
+    await callWithCookie(legacyCookie, 'DELETE', `/admin/api/kb/uploads/${encodeURIComponent(legacyProbe.body.uploadId)}`)
+
+    const legacyCrossMove = await callWithCookie(legacyCookie, 'POST', `/admin/api/kb/spaces/${threeSpaceOwned.id}/folders/rename`, {
+      fromPrefix: 'linked-dir',
+      toPrefix: 'stolen-dir',
+      targetSpaceId: threeSpaceTarget.id,
+    })
+    assert.equal(legacyCrossMove.status, 403, 'legacy admin in three-admin mode must not rewrite active profiles via cross-space folder move')
+    assert.equal(legacyCrossMove.body.error, 'kb_folder_profile_rewrite_forbidden')
+
+    console.log('✓ Domain 3 knowledge-server security, ticket, quota, and concurrency regressions verified')
   } finally {
     await app?.close().catch(() => undefined)
     if (!app && db) await db.close().catch(() => undefined)

@@ -1,7 +1,7 @@
 import { type KnowledgeAttachmentRef, type KnowledgeCreationPolicy, normalizePosixPath } from '../shared/types.ts'
 import { AUDIT_YIELD_EVERY, type DesiredSpacesFile, type DesiredSpaceSummary, isInsideDir, isLockError, isValidSha256, isValidSlug, type LedgerDocument, type LedgerFileEntry, type LedgerSpaceEntry, LOCK_RETRY_DELAYS_MS, MAX_PRUNE_DEPTH, MAX_PRUNE_ENTRIES, SAFE_SPACE_ID_RE, type ServerSpaceSummaryResponse, sleep, type SyncEngineHost, yieldEventLoop } from './sync-types.ts'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { chmod, copyFile, link, lstat, mkdir, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -45,6 +45,12 @@ export async function makeReadOnly(path: string): Promise<void> {
 }
 
 export async function makeWritableAndRemove(path: string): Promise<void> {
+  const info = await lstat(path).catch(() => undefined)
+  if (info === undefined) return
+  if (info.isSymbolicLink()) {
+    await removeSymlinkOrJunction(path)
+    return
+  }
   if (process.platform === 'win32') {
     await chmod(path, 0o644).catch(() => undefined)
   }
@@ -172,13 +178,18 @@ export async function materializeFromObject(objectPath: string, destPath: string
         await copyFile(objectPath, tmp)
       }
     }
+    if (process.platform !== 'win32') {
+      await makeReadOnly(tmp)
+    }
     try {
       await renameWithRetry(tmp, destPath)
     } catch (error) {
       await makeWritableAndRemove(tmp).catch(() => undefined)
       throw error
     }
-    await makeReadOnly(destPath)
+    if (process.platform === 'win32') {
+      await makeReadOnly(destPath)
+    }
     return linkMode
   } finally {
     if (process.platform === 'win32') {
@@ -762,7 +773,30 @@ export async function sha256File(path: string): Promise<string> {
     const base = resolve(ctx.knowledgeDir)
     const dir = resolve(base, slug)
     if (!isInsideDir(base, dir)) return true
-    if (!existsSync(dir)) return true
+    let info
+    try {
+      info = lstatSync(dir)
+    } catch (_missingDir) {
+      // Directory already absent.
+      return true
+    }
+    if (info.isSymbolicLink()) {
+      try {
+        unlinkSync(dir)
+        return true
+      } catch (_unlinkErr) {
+        if (process.platform === 'win32') {
+          try {
+            rmdirSync(dir)
+            return true
+          } catch (_rmdirErr) {
+            // Directory junction locked; caller will retry later.
+            return false
+          }
+        }
+        return false
+      }
+    }
     makeTreeWritable(dir)
     try {
       rmSync(dir, { recursive: true, force: true })

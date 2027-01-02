@@ -19,7 +19,9 @@ interface KbTicketPayload {
   runId?: string
   tenantId: string
   userId: string
+  spaceId: string
   targetId: string
+  version?: number
   sha256: string
   relPath: string
   mimeType: string
@@ -53,35 +55,48 @@ function verifyKbTicket(rootSecret: string, expectedTenantId: string, token: str
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
   const rec = parsed as Record<string, unknown>
   const authKind = rec['authKind']
+  const kind = rec['kind']
+  const versionRaw = rec['version']
   if (
     rec['v'] !== 1
-    || (rec['kind'] !== 'doc' && rec['kind'] !== 'sub')
+    || (kind !== 'doc' && kind !== 'sub')
     || (rec['mode'] !== 'download' && rec['mode'] !== 'preview')
     || (authKind !== 'device' && authKind !== 'run')
     || rec['tenantId'] !== expectedTenantId
     || typeof rec['userId'] !== 'string' || rec['userId'] === ''
+    || typeof rec['spaceId'] !== 'string' || rec['spaceId'] === ''
     || typeof rec['targetId'] !== 'string' || rec['targetId'] === ''
     || typeof rec['sha256'] !== 'string' || !/^[0-9a-f]{64}$/.test(rec['sha256'])
     || typeof rec['relPath'] !== 'string' || rec['relPath'] === ''
     || typeof rec['mimeType'] !== 'string'
     || typeof rec['sizeBytes'] !== 'number' || !Number.isSafeInteger(rec['sizeBytes']) || rec['sizeBytes'] < 0
-    || typeof rec['exp'] !== 'number' || rec['exp'] <= now
+    || typeof rec['exp'] !== 'number' || !Number.isSafeInteger(rec['exp']) || rec['exp'] <= now
   ) {
     return undefined
   }
+  if (kind === 'doc') {
+    if (typeof versionRaw !== 'number' || !Number.isSafeInteger(versionRaw) || versionRaw < 1) {
+      return undefined
+    }
+  } else if (versionRaw !== undefined) {
+    return undefined
+  }
+  const versionField = kind === 'doc' ? { version: versionRaw as number } : {}
   if (authKind === 'device') {
     if (typeof rec['deviceId'] !== 'string' || rec['deviceId'] === '' || rec['runId'] !== undefined) {
       return undefined
     }
     return {
       v: 1,
-      kind: rec['kind'],
+      kind,
       mode: rec['mode'],
       authKind: 'device',
       deviceId: rec['deviceId'],
       tenantId: expectedTenantId,
       userId: rec['userId'],
+      spaceId: rec['spaceId'],
       targetId: rec['targetId'],
+      ...versionField,
       sha256: rec['sha256'],
       relPath: rec['relPath'],
       mimeType: rec['mimeType'],
@@ -94,13 +109,15 @@ function verifyKbTicket(rootSecret: string, expectedTenantId: string, token: str
   }
   return {
     v: 1,
-    kind: rec['kind'],
+    kind,
     mode: rec['mode'],
     authKind: 'run',
     runId: rec['runId'],
     tenantId: expectedTenantId,
     userId: rec['userId'],
+    spaceId: rec['spaceId'],
     targetId: rec['targetId'],
+    ...versionField,
     sha256: rec['sha256'],
     relPath: rec['relPath'],
     mimeType: rec['mimeType'],
@@ -154,7 +171,9 @@ export function registerKnowledgeTicketRoutes(router: Router, app: AppContext, k
       ...authContext,
       tenantId: store.tenantId,
       userId: person.id,
+      spaceId: found.document.space_id,
       targetId: found.document.id,
+      version: Number(found.document.current_version),
       sha256: found.document.sha256,
       relPath: found.document.rel_path,
       mimeType,
@@ -207,6 +226,7 @@ export function registerKnowledgeTicketRoutes(router: Router, app: AppContext, k
       deviceId,
       tenantId: store.tenantId,
       userId: person.id,
+      spaceId: sub.space_id,
       targetId: sub.id,
       sha256: sub.sha256,
       relPath: sub.rel_path,
@@ -317,12 +337,22 @@ export function registerKnowledgeTicketRoutes(router: Router, app: AppContext, k
       if (found === undefined || found.document.deleted_at !== null) {
         throw new HttpError(404, 'kb_document_not_found', 'document not found')
       }
+      if (
+        found.document.space_id !== payload.spaceId
+        || Number(found.document.current_version) !== payload.version
+        || found.document.sha256 !== payload.sha256
+      ) {
+        throw new HttpError(409, 'kb_ticket_stale', 'document changed since ticket was issued')
+      }
       await assertRunAllowedSpace(runAllowedSpaceIds, found.document.space_id, person.id, payload.runId)
       await knowledgeStore.assertPathPermission(person, found.document.space_id, found.document.rel_path, 'read')
     } else {
       const sub = await knowledgeStore.getSubmission(payload.targetId)
       if (sub === undefined) {
         throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+      }
+      if (sub.space_id !== payload.spaceId || sub.sha256 !== payload.sha256) {
+        throw new HttpError(409, 'kb_ticket_stale', 'submission changed since ticket was issued')
       }
       if (!await knowledgeStore.canAccessSubmission(person, sub)) {
         throw new HttpError(403, 'kb_forbidden', 'access to submission denied')

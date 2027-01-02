@@ -1,11 +1,11 @@
 import type { CreateKnowledgeSpaceInput, KnowledgeCreationPolicy, KnowledgeDocumentDownload, KnowledgeFolderPermissionItem, KnowledgeOrgPickerData, KnowledgeSnapshot, KnowledgeSpaceMemberItem, KnowledgeSpaceMemberWriteItem, KnowledgeSpaceState, KnowledgeSubmissionView, UpdateKnowledgeSpaceInput } from '../shared/types.ts'
-import { makeReadOnly, makeWritableAndRemove, removeSymlinkOrJunction, renameWithRetry, sha256File } from './fs-store.ts'
+import { ensureSafeParentDirectories, makeReadOnly, makeWritableAndRemove, removeSymlinkOrJunction, renameWithRetry, sha256File } from './fs-store.ts'
 import { CHUNKED_UPLOAD_THRESHOLD_BYTES, uploadFileChunked } from './chunked-upload.ts'
 import { downloadBlobRangeToTempFile, MAX_PROTOCOL_FILE_BYTES } from './stream-download.ts'
 import { CHANGES_PAGE_LIMIT, type ChangesPageResponse, createTooLargeError, CREDENTIAL_SETTLE_RETRY_MS, decodeHeaderValue, DOWNLOAD_RPC_MAX_BYTES, extractErrorMessage, FETCH_BLOB_TIMEOUT_MS, FETCH_DEFAULT_TIMEOUT_MS, FETCH_UPLOAD_TIMEOUT_MS, isReplayableBody, isSafeSize, isValidSha256, isValidSlug, JSON_META_MAX_BYTES, MANIFEST_MAX_BYTES, type ManifestDocumentEntry, type ManifestResponse, type PreviewErrorMeta, readBinaryCapped, readJsonCapped, SAFE_SPACE_ID_RE, type ServerSpaceSummaryResponse, type SyncEngineHost } from './sync-types.ts'
 import { createHash, randomBytes } from 'node:crypto'
-import { constants, mkdirSync } from 'node:fs'
-import { chmod, lstat, open, rm } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { chmod, lstat, open } from 'node:fs/promises'
 import { join } from 'node:path'
 
   export async function cancelBody(ctx: SyncEngineHost, res: Response): Promise<void> {
@@ -203,10 +203,13 @@ import { join } from 'node:path'
     const inflight = ctx.inFlightDownloads.get(sha256)
     if (inflight !== undefined) return inflight
     const task = (async () => {
+      ensureSafeParentDirectories(ctx.objectsDir, objPath, true)
       const existingObj = await lstat(objPath).catch(() => undefined)
       if (existingObj !== undefined) {
         if (existingObj.isSymbolicLink()) {
           await removeSymlinkOrJunction(objPath).catch(() => undefined)
+        } else if (existingObj.isDirectory()) {
+          throw new Error('object cache path is a directory')
         } else if (existingObj.isFile() && existingObj.size === sizeBytes) {
           const actualDigest = await sha256File(objPath).catch(() => '')
           if (actualDigest === sha256) {
@@ -218,15 +221,19 @@ import { join } from 'node:path'
           await chmod(objPath, 0o644).catch(() => undefined)
         }
       }
-      mkdirSync(ctx.objectsDir, { recursive: true })
       const tmpPath = join(ctx.objectsDir, `.dl-${sha256}-${randomBytes(4).toString('hex')}.tmp`)
       try {
         await downloadBlobRangeToTempFile(ctx, sha256, sizeBytes, tmpPath, signal)
+        if (process.platform !== 'win32') {
+          await makeReadOnly(tmpPath)
+        }
         await renameWithRetry(tmpPath, objPath)
-        await makeReadOnly(objPath)
+        if (process.platform === 'win32') {
+          await makeReadOnly(objPath)
+        }
         return objPath
       } catch (error) {
-        await rm(tmpPath, { force: true }).catch(() => undefined)
+        await makeWritableAndRemove(tmpPath).catch(() => undefined)
         throw error
       }
     })()

@@ -121,11 +121,13 @@ export type ChunkedUploadCompleteResult =
       created: boolean
       document: KbDocumentRow
       sizeBytes: number
+      replayed?: boolean
     }
   | {
       targetKind: 'submission'
       submission: KbSubmissionRow
       sizeBytes: number
+      replayed?: boolean
     }
 
 export function createKnowledgeChunkedUploadOps(
@@ -256,7 +258,7 @@ export function createKnowledgeChunkedUploadOps(
         if (input.person === undefined) {
           throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
         }
-        const [userStats, tenantStats, activeUserSubRow] = await Promise.all([
+        const [userStats, tenantStats, activeUserSubRow, activeTenantSubRow] = await Promise.all([
           conn.get<{ cnt: number; total: number }>(
             "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
             [tenantId, input.person.id],
@@ -265,15 +267,19 @@ export function createKnowledgeChunkedUploadOps(
             "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
             [tenantId],
           ),
-          conn.get<{ total: number }>(
-            "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
+          conn.get<{ cnt: number; total: number }>(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
             [tenantId, input.person.id, now],
+          ),
+          conn.get<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $2",
+            [tenantId, now],
           ),
         ])
         const maxPendingUserBytes = effectiveSubmissionUserPendingBytesMax(limits.maxFileBytes)
-        const userCount = Number(userStats?.cnt ?? 0)
+        const userCount = Number(userStats?.cnt ?? 0) + Number(activeUserSubRow?.cnt ?? 0) + (reserveState.inFlightUserSubmissionCount.get(input.person.id) ?? 0)
         const userBytes = Number(userStats?.total ?? 0)
-        const tenantCount = Number(tenantStats?.cnt ?? 0)
+        const tenantCount = Number(tenantStats?.cnt ?? 0) + Number(activeTenantSubRow?.cnt ?? 0) + reserveState.inFlightSubmissionCount
         if (userCount >= SUBMISSION_USER_PENDING_MAX || userBytes >= maxPendingUserBytes) {
           throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for user')
         }
@@ -313,37 +319,53 @@ export function createKnowledgeChunkedUploadOps(
       ...(input.allowTenantCasInstant === true ? { allowTenantCasInstant: true } : {}),
       ...(input.person !== undefined ? { person: input.person } : {}),
     })) {
-      await checkSpaceOrSubmissionQuota(db)
-      if (input.targetKind === 'submission') {
-        if (input.person === undefined) {
-          throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
+      const verifyInstantBlobInTx = async (tx: Db, txNow: number, acquireQuotaLock: boolean): Promise<void> => {
+        if (acquireQuotaLock) await lockQuota(tx, tenantId)
+        const touched = await tx.run(
+          'UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3 AND size_bytes = $4',
+          [txNow, tenantId, normalizedSha, input.totalBytes],
+        )
+        if (touched !== 1) {
+          throw new HttpError(409, 'kb_instant_blob_missing', 'instant blob no longer available')
         }
-        const submission = await submissions.createSubmission({
-          person: input.person,
+      }
+      await checkSpaceOrSubmissionQuota(db)
+      try {
+        if (input.targetKind === 'submission') {
+          if (input.person === undefined) {
+            throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
+          }
+          const submission = await submissions.createSubmission({
+            person: input.person,
+            spaceId: input.spaceId,
+            relPath: normalized.relPath,
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            ...(input.note !== undefined ? { note: input.note } : {}),
+            digest: normalizedSha,
+            sizeBytes: input.totalBytes,
+            beforeCommitInTx: (tx, txNow) => verifyInstantBlobInTx(tx, txNow, false),
+          })
+          return { instant: true, targetKind: 'submission', submission, sizeBytes: input.totalBytes }
+        }
+        const { document, created } = await docs.saveUploadedDocument({
           spaceId: input.spaceId,
           relPath: normalized.relPath,
           ...(input.title !== undefined ? { title: input.title } : {}),
-          ...(input.note !== undefined ? { note: input.note } : {}),
+          ...(input.note !== undefined ? { changeNote: input.note } : {}),
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          ...(input.tags !== undefined ? { tags: input.tags } : {}),
+          ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+          ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
           digest: normalizedSha,
           sizeBytes: input.totalBytes,
+          actorId: input.actor.userId,
+          bumpRevision: input.batchCommit !== false,
+          beforeCommitInTx: (tx, txNow) => verifyInstantBlobInTx(tx, txNow, true),
         })
-        return { instant: true, targetKind: 'submission', submission, sizeBytes: input.totalBytes }
+        return { instant: true, targetKind: 'document', created, document, sizeBytes: input.totalBytes }
+      } catch (err) {
+        if (!(err instanceof HttpError && err.code === 'kb_instant_blob_missing')) throw err
       }
-      const { document, created } = await docs.saveUploadedDocument({
-        spaceId: input.spaceId,
-        relPath: normalized.relPath,
-        ...(input.title !== undefined ? { title: input.title } : {}),
-        ...(input.note !== undefined ? { changeNote: input.note } : {}),
-        ...(input.summary !== undefined ? { summary: input.summary } : {}),
-        ...(input.tags !== undefined ? { tags: input.tags } : {}),
-        ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
-        ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
-        digest: normalizedSha,
-        sizeBytes: input.totalBytes,
-        actorId: input.actor.userId,
-        bumpRevision: input.batchCommit !== false,
-      })
-      return { instant: true, targetKind: 'document', created, document, sizeBytes: input.totalBytes }
     }
 
     const requestedPartSize = input.partSizeBytes !== undefined && Number.isSafeInteger(input.partSizeBytes)
@@ -527,6 +549,13 @@ export function createKnowledgeChunkedUploadOps(
     try {
       written = await streamReadableToFileCapped(req, tmpPartPath, expectedSize)
     } catch (error) {
+      const latest = await db.get<{ status: string }>(
+        'SELECT status FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, uploadId],
+      ).catch(() => undefined)
+      if (latest === undefined || latest.status === 'aborted' || latest.status === 'completed') {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
       if (isStorageWriteError(error)) throw storageUnwritableError(error)
       throw error
     }
@@ -541,7 +570,7 @@ export function createKnowledgeChunkedUploadOps(
     }
 
     const now = Date.now()
-    let outcome: 'ok' | 'closed' | 'expired' = 'closed'
+    let outcome: 'ok' | 'completing' | 'terminated' | 'expired' = 'completing'
     try {
       outcome = await db.transaction(async (tx) => {
         const lockSuffix = tx.engine === 'postgres' ? ' FOR UPDATE' : ''
@@ -549,8 +578,11 @@ export function createKnowledgeChunkedUploadOps(
           `SELECT status, parts_json, expires_at FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2${lockSuffix}`,
           [tenantId, uploadId],
         )
-        if (current === undefined || current.status !== 'uploading') {
-          return 'closed'
+        if (current === undefined || current.status === 'aborted' || current.status === 'completed') {
+          return 'terminated'
+        }
+        if (current.status !== 'uploading') {
+          return 'completing'
         }
         if (Number(current.expires_at) <= now) {
           return 'expired'
@@ -562,7 +594,7 @@ export function createKnowledgeChunkedUploadOps(
           "UPDATE kb_upload_sessions SET parts_json = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'uploading'",
           [JSON.stringify(sorted), now, tenantId, uploadId],
         )
-        if (updated === 0) return 'closed'
+        if (updated === 0) return 'completing'
         await rename(tmpPartPath, finalPartPath)
         return 'ok'
       }, { isolation: 'read_committed' })
@@ -574,6 +606,9 @@ export function createKnowledgeChunkedUploadOps(
 
     if (outcome !== 'ok') {
       await rm(tmpPartPath, { force: true }).catch(() => undefined)
+      if (outcome === 'terminated') {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
       if (outcome === 'expired') {
         throw new HttpError(410, 'kb_upload_expired', 'upload session expired')
       }
@@ -618,7 +653,7 @@ export function createKnowledgeChunkedUploadOps(
       if (current.status === 'completed') {
         const cached = parseCompletedUploadResult(current.result_json)
         if (cached !== undefined) {
-          return { kind: 'idempotent' as const, result: cached }
+          return { kind: 'idempotent' as const, row: current, result: cached }
         }
         throw new HttpError(409, 'kb_upload_closed', 'upload session is already completed')
       }
@@ -639,6 +674,9 @@ export function createKnowledgeChunkedUploadOps(
     }, { isolation: 'read_committed' })
 
     if (claimOutcome.kind === 'idempotent') {
+      if (authorizeCommit !== undefined) {
+        await authorizeCommit({ spaceId: claimOutcome.row.space_id, relPath: claimOutcome.row.rel_path, targetKind: claimOutcome.row.target_kind })
+      }
       if (completeSha !== undefined) {
         const persistedSha = claimOutcome.result.targetKind === 'document'
           ? claimOutcome.result.document.sha256
@@ -647,7 +685,7 @@ export function createKnowledgeChunkedUploadOps(
           throw new HttpError(400, 'kb_checksum_mismatch', 'assembled file sha256 does not match sha256')
         }
       }
-      return claimOutcome.result
+      return { ...claimOutcome.result, replayed: true }
     }
     const row = claimOutcome.row
 
@@ -708,6 +746,10 @@ export function createKnowledgeChunkedUploadOps(
         }
         if (completeSha !== undefined && assembled.sha256 !== completeSha) {
           throw new HttpError(400, 'kb_checksum_mismatch', 'assembled file sha256 does not match sha256')
+        }
+        // Re-verify caller permission after potentially long part assembly before final DB commit.
+        if (authorizeCommit !== undefined) {
+          await authorizeCommit({ spaceId: row.space_id, relPath: row.rel_path, targetKind: row.target_kind })
         }
 
         const claimCompletingInTx = async (tx: Db, txNow: number): Promise<void> => {
