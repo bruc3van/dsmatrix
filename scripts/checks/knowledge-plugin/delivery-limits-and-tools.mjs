@@ -607,6 +607,16 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
       assert.equal(symObjSpace?.status, 'error', 'sync must fail when .objects is replaced with a symbolic link')
       assert.match(String(symObjSpace?.lastError ?? ''), /symbolic link/i)
       assert.equal(readdirSync(symTarget).length, 0, '.objects symlink target must remain untouched')
+
+      // Ancestor symlink above KB root (e.g. macOS /var -> /private/var or symlinked home) must NOT false-positive.
+      const { ensureSafeParentDirectories } = await import('../../../packages/knowledge-plugin/src/host/fs-store.ts')
+      const realAncestor = join(phaseDir, 'real-ancestor-home')
+      const symAncestor = join(phaseDir, 'sym-ancestor-home')
+      mkdirSync(realAncestor, { recursive: true })
+      symlinkSync(realAncestor, symAncestor, 'dir')
+      const kbRootUnderSym = join(symAncestor, 'knowledge', '.on-demand')
+      ensureSafeParentDirectories(kbRootUnderSym, join(kbRootUnderSym, 'space1', 'sub', 'file.txt'), true)
+      assert.equal(existsSync(join(realAncestor, 'knowledge', '.on-demand', 'space1', 'sub')), true)
     }
 
     // 4. Clean stream abort cleanup in streamResponseToTempFile (no leaked temp file or hanging read)

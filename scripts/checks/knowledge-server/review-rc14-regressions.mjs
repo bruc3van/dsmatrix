@@ -438,6 +438,107 @@ export async function runReviewRc14KnowledgeRegressions() {
     assert.equal(legacyCrossMove.status, 403, 'legacy admin in three-admin mode must not rewrite active profiles via cross-space folder move')
     assert.equal(legacyCrossMove.body.error, 'kb_folder_profile_rewrite_forbidden')
 
+    // 7. Expired kb_upload_sessions (expires_at <= now) MUST NOT block space/tenant quotas.
+    const expiredSpace = await kb.createSpace({ slug: 'expired-quota-d3', name: 'Expired Quota Space', quotaBytes: 1024 * 1024 }, admin.id, { autoGrantManagerUserId: admin.id })
+    const expSession = await kb.initChunkedUpload({
+      spaceId: expiredSpace.id,
+      targetKind: 'document',
+      actor,
+      relPath: 'exp/abandoned.bin',
+      totalBytes: 900 * 1024,
+    })
+    assert.equal(expSession.instant, false)
+    await db.run(
+      'UPDATE kb_upload_sessions SET expires_at = $1 WHERE tenant_id = $2 AND id = $3',
+      [Date.now() - 5000, tenantId, expSession.uploadId],
+    )
+    const afterExpiryDirect = Readable.from([Buffer.alloc(500 * 1024, 0x43)])
+    Object.assign(afterExpiryDirect, { headers: { 'content-length': String(500 * 1024) } })
+    const stagedAfterExpiry = await kb.stageStreamToTemp(afterExpiryDirect, { spaceId: expiredSpace.id, relPath: 'exp/fresh.bin' })
+    await kb.cleanupStagedBlob(stagedAfterExpiry)
+    const afterExpiryChunked = await kb.initChunkedUpload({
+      spaceId: expiredSpace.id,
+      targetKind: 'document',
+      actor,
+      relPath: 'exp/fresh-chunked.bin',
+      totalBytes: 500 * 1024,
+    })
+    assert.equal(afterExpiryChunked.instant, false)
+    await kb.abortChunkedUpload(afterExpiryChunked.uploadId, actor)
+
+    // 8. Idempotent /complete retry on the 10th pending submission MUST return 201 (not 429 kb_submission_limit),
+    //    and MUST still return 403 after contributions are disabled / permission revoked.
+    const tenthMember = await app.store.createUser({ name: 'TenthSub', email: 'tenth-sub@d3.test', role: 'member' })
+    const tenthSpace = await kb.createSpace({ slug: 'tenth-sub-d3', name: 'Tenth Sub Space', allowContributions: true }, admin.id, { autoGrantManagerUserId: admin.id })
+    await kb.replacePermissions(tenthSpace.id, [
+      { targetType: 'user', targetId: admin.id, permission: 'manage' },
+      { targetType: 'user', targetId: tenthMember.id, permission: 'read' },
+    ], admin.id)
+    const devTenth = await enrollDevice(base, 'tenth-sub@d3.test', PROTOCOL_VERSION)
+    const verifiedTenth = verifyDocument(await (await devTenth.signedFetch('GET', API.desiredState)).json(), keys)
+    assert.equal(verifiedTenth.ok, true)
+    const tenthKbToken = verifiedTenth.value.credentials?.DSMATRIX_KB_TOKEN
+    assert.ok(typeof tenthKbToken === 'string')
+    const tenthActor = { actorType: 'user', userId: tenthMember.id }
+    for (let i = 0; i < 9; i += 1) {
+      const staged = await stageUpload(`contrib/pre-${i}.txt`, `pre-${i}`, { spaceId: tenthSpace.id })
+      await kb.createSubmission({ person: tenthMember, spaceId: tenthSpace.id, relPath: `contrib/pre-${i}.txt`, digest: (await kb.completeChunkedUpload(staged, actor)).document.sha256, sizeBytes: `pre-${i}`.length })
+    }
+    const tenthPayload = Buffer.from('tenth pending submission replay test')
+    const tenthInitRes = await fetch(base + API.knowledgeUploads, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ targetKind: 'submission', spaceId: tenthSpace.id, relPath: 'contrib/tenth.txt', totalBytes: tenthPayload.length }),
+    })
+    assert.equal(tenthInitRes.status, 201)
+    const tenthInit = await tenthInitRes.json()
+    assert.equal((await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(tenthInit.uploadId)}/parts/0`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/octet-stream' },
+      body: tenthPayload,
+    })).status, 200)
+    const tenthComp1 = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(tenthInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(tenthComp1.status, 201)
+    const tenthComp2 = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(tenthInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(tenthComp2.status, 201, 'idempotent retry on 10th pending submission must succeed with 201, not 429')
+    await kb.updateSpace(tenthSpace.id, { allowContributions: false })
+    const tenthCompDisabled = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(tenthInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(tenthCompDisabled.status, 403, 'idempotent submission retry must return 403 when contributions are disabled')
+    assert.equal(tenthActor.userId, tenthMember.id)
+
+    // 9. Ticket redemption after same-space rename serves live relPath and mimeType.
+    const renameSpace = await kb.createSpace({ slug: 'ticket-rename-d3', name: 'Ticket Rename Space' }, admin.id, { autoGrantManagerUserId: admin.id })
+    await kb.replacePermissions(renameSpace.id, [
+      { targetType: 'user', targetId: admin.id, permission: 'manage' },
+      { targetType: 'user', targetId: tenthMember.id, permission: 'read' },
+    ], admin.id)
+    const renUp = await stageUpload('docs/original.txt', 'hello live rename', { spaceId: renameSpace.id })
+    const renDoc = (await kb.completeChunkedUpload(renUp, actor)).document
+    const renTicketRes = await fetch(base + `${API.knowledgeDocuments}/${encodeURIComponent(renDoc.id)}/ticket`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'download' }),
+    })
+    assert.equal(renTicketRes.status, 200)
+    const renTicket = await renTicketRes.json()
+    await kb.updateDocument({ docId: renDoc.id, spaceId: renameSpace.id, relPath: 'docs/renamed.md', actorId: admin.id })
+    const renRedeem = await fetch(base + renTicket.url)
+    assert.equal(renRedeem.status, 200)
+    assert.equal(decodeURIComponent(renRedeem.headers.get('x-kb-rel-path') ?? ''), 'docs/renamed.md')
+    assert.equal(renRedeem.headers.get('x-kb-mime-type'), 'text/markdown')
+
     console.log('✓ Domain 3 knowledge-server security, ticket, quota, and concurrency regressions verified')
   } finally {
     await app?.close().catch(() => undefined)
