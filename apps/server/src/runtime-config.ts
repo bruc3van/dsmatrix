@@ -13,7 +13,7 @@
 
 import { PROTOCOL_VERSION } from '@dsmatrix/protocol'
 import { SERVER_VERSION } from './app-helpers.ts'
-import type { ServerConfig } from './config.ts'
+import { DEFAULT_REQUEST_TIMEOUT_MS, type ServerConfig } from './config.ts'
 import { parseDbStatementTimeoutMs } from './db.ts'
 import { ENV_CATALOG_BY_SERVER_KEY, type EnvCategory } from './env-catalog.ts'
 import { isEmergencyDlpBypassEnabled } from './gateway-dlp.ts'
@@ -206,6 +206,14 @@ export function buildRuntimeConfigSnapshot(input: BuildRuntimeConfigInput): Runt
     isModified: tlsCaConfigured,
     status: tlsCaConfigured ? 'ok' : undefined,
   })
+  addItem('DSMATRIX_TRUST_PROXY', config.trustProxy.raw, {
+    isModified: config.trustProxy.mode !== 'off',
+    status: config.trustProxy.allowPrivate ? 'warn' : 'ok',
+  })
+  addItem('DSMATRIX_REQUEST_TIMEOUT_MS', String(config.requestTimeoutMs), {
+    isModified: config.requestTimeoutMs !== DEFAULT_REQUEST_TIMEOUT_MS,
+    status: 'ok',
+  })
 
   // Auth, Identity & Rate Limits
   addItem('DSMATRIX_BOOTSTRAP_TOKEN', '', {
@@ -331,6 +339,15 @@ export function buildRuntimeConfigSnapshot(input: BuildRuntimeConfigInput): Runt
       envKey: 'DSMATRIX_OUTBOUND_POLICY',
       messageZh: '当前出站 SSRF 策略为 allow-all（允许全部私网与回环地址）；生产内网建议改为 DSMATRIX_OUTBOUND_POLICY=intranet 或精确配置 DSMATRIX_ALLOWED_PRIVATE_HOSTS。',
       messageEn: 'Outbound SSRF policy is allow-all (all private and loopback targets permitted); prefer intranet or explicit DSMATRIX_ALLOWED_PRIVATE_HOSTS in production.',
+    })
+  }
+  if (config.trustProxy.allowPrivate) {
+    warnings.push({
+      code: 'trust_proxy_broad_private',
+      severity: 'warn',
+      envKey: 'DSMATRIX_TRUST_PROXY',
+      messageZh: '当前 DSMATRIX_TRUST_PROXY 包含宽泛的 private 规则；若员工终端同样位于 RFC1918 内网，建议收敛为精确反代 IP/CIDR（如 loopback,172.16.0.0/12）并在最外层反代使用 $remote_addr 覆盖 X-Forwarded-For。',
+      messageEn: 'DSMATRIX_TRUST_PROXY includes broad private trust; if client devices also use RFC1918 intranet IPs, narrow to exact proxy IP/CIDR and overwrite X-Forwarded-For with $remote_addr at the edge proxy.',
     })
   }
   if (config.publicUrl.startsWith('http://') && !isLoopbackPublicUrl(config.publicUrl)) {

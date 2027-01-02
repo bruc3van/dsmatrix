@@ -14,6 +14,10 @@ DESKTOP_SUFFIXES = (
     'linux-amd64.deb',
     'linux-x86_64.AppImage',
 )
+SERVER_ARCH_SPECS = (
+    ('amd64', 'linux/amd64'),
+    ('arm64', 'linux/arm64'),
+)
 PUBLIC_BASE_URL = 'https://downloads.dsmatrix.app'
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 KEY_PATTERNS = {
@@ -182,6 +186,63 @@ def delete_keys(endpoint, bucket, keys):
         s3(endpoint, 's3api', 'delete-object', '--bucket', bucket, '--key', key)
 
 
+def prepare_server_release(version, assets):
+    found = {}
+    checks = {}
+    files = []
+    sum_lines = []
+    for arch, platform in SERVER_ARCH_SPECS:
+        package = f'DSMatrix-Server-{version}-linux-{arch}-offline.tar.gz'
+        pkg_path = assets / package
+        if not pkg_path.is_file():
+            continue
+        pkg_sha = object_bytes(pkg_path)
+        checksum = assets / f'{package}.sha256'
+        checksum.write_text(f'{pkg_sha}  {package}\n')
+        found[arch] = {'package': package, 'platform': platform, 'sha256': pkg_sha}
+        checks[package] = pkg_sha
+        files.extend([package, checksum.name])
+        sum_lines.append(f'{pkg_sha}  {package}\n')
+
+    if 'amd64' not in found:
+        raise SystemExit(f'Missing required server archive: DSMatrix-Server-{version}-linux-amd64-offline.tar.gz')
+
+    checksums_all = assets / 'SHA256SUMS.txt'
+    checksums_all.write_text(''.join(sum_lines))
+    revision = object_bytes(checksums_all)
+    files.append(checksums_all.name)
+
+    primary = found['amd64']
+    feed = {
+        'version': version,
+        'platform': primary['platform'],
+        'sha256': primary['sha256'],
+        'platforms': {
+            f'linux-{arch}': {
+                'platform': entry['platform'],
+                'filename': entry['package'],
+                'sha256': entry['sha256'],
+            }
+            for arch, entry in found.items()
+        },
+    }
+    return revision, files, checks, feed
+
+
+def populate_server_feed_urls(feed, prefix):
+    platforms = feed.get('platforms') or {}
+    for entry in platforms.values():
+        package = entry['filename']
+        entry['url'] = f'{PUBLIC_BASE_URL}/{prefix}/{quote(package)}'
+        entry['checksumsUrl'] = entry['url'] + '.sha256'
+    primary = platforms.get('linux-amd64')
+    if primary is not None:
+        feed['url'] = primary['url']
+        feed['checksumsUrl'] = primary['checksumsUrl']
+    feed['sha256sumsUrl'] = f'{PUBLIC_BASE_URL}/{prefix}/SHA256SUMS.txt'
+    return feed
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     kind, tag, directory = args
@@ -211,13 +272,7 @@ def main(argv=None):
         revision = object_bytes(checksums)
         files = sorted(expected_names) + [checksums.name]
     else:
-        package = f'DSMatrix-Server-{version}-linux-amd64-offline.tar.gz'
-        revision = object_bytes(assets / package)
-        checksum = assets / f'{package}.sha256'
-        checksum.write_text(f'{revision}  {package}\n')
-        checks = {package: revision}
-        files = [package, checksum.name]
-        feed = {'version': version, 'platform': 'linux/amd64', 'sha256': revision}
+        revision, files, checks, feed = prepare_server_release(version, assets)
 
     rev_prefix = revision[:16]
     prefix = f'{kind}/{tag}/{rev_prefix}'
@@ -233,8 +288,7 @@ def main(argv=None):
             entry['url'] = f'{PUBLIC_BASE_URL}/{prefix}/{quote(name)}'
         feed['checksumsUrl'] = f'{PUBLIC_BASE_URL}/{prefix}/SHA256SUMS.txt'
     else:
-        feed['url'] = f'{PUBLIC_BASE_URL}/{prefix}/{quote(package)}'
-        feed['checksumsUrl'] = feed['url'] + '.sha256'
+        populate_server_feed_urls(feed, prefix)
 
     release_feed = assets / f'r2-{marker}'
     release_feed.write_text(json.dumps(feed, ensure_ascii=False) + '\n')
@@ -260,7 +314,7 @@ def main(argv=None):
     new_size = sum(path.stat().st_size for path, key in planned_uploads if key not in existing)
     if current_version is None or numeric(current_version) <= numeric(version):
         new_size += max(0, release_feed.stat().st_size - existing.get(root_key, 0))
-    budget = 7_000_000_000 if kind == 'desktop' else 1_000_000_000
+    budget = 7_000_000_000 if kind == 'desktop' else 2_500_000_000
     if sum(existing.values()) + new_size > budget:
         raise SystemExit(f'{kind} publishing would exceed its {budget}-byte storage budget')
 

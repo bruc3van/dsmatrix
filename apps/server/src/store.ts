@@ -214,27 +214,25 @@ function normalizeTenant(row: TenantRecord): TenantRecord {
   }
 }
 
+export function defaultClientUpdateModeFor(outboundPolicy?: string): ClientUpdateMode {
+  return outboundPolicy === 'intranet' ? 'hosted' : 'official'
+}
+
 export function tenantClientUpdatePolicy(
   row: Pick<TenantRecord, 'client_update_mode' | 'client_update_auto_check' | 'client_update_force' | 'client_update_min_version'>,
+  options?: { defaultMode?: ClientUpdateMode },
 ): ClientUpdatePolicy {
   const rawMode = row.client_update_mode
-  // Removed intranet/locked modes fall back to hosted rather than official so clients stay off public GitHub.
   const mode: ClientUpdateMode = rawMode === 'hosted' || rawMode === 'custom' || rawMode === 'disabled'
     ? 'hosted'
-    : 'official'
-  const autoCheck = row.client_update_auto_check === null || row.client_update_auto_check === undefined
-    ? undefined
-    : Number(row.client_update_auto_check) !== 0
+    : rawMode === 'official'
+      ? 'official'
+      : (options?.defaultMode ?? 'official')
+  const autoCheck = row.client_update_auto_check == null ? undefined : Number(row.client_update_auto_check) !== 0
   const force = Number(row.client_update_force ?? 0) !== 0
   const minVersion = typeof row.client_update_min_version === 'string' && row.client_update_min_version.trim() !== ''
-    ? row.client_update_min_version.trim()
-    : undefined
-  return {
-    mode,
-    ...autoCheck !== undefined && { autoCheck },
-    force,
-    ...minVersion !== undefined && { minVersion },
-  }
+    ? row.client_update_min_version.trim() : undefined
+  return { mode, ...autoCheck !== undefined && { autoCheck }, force, ...minVersion !== undefined && { minVersion } }
 }
 
 export function tenantClientDownloadPortal(

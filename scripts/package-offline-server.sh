@@ -4,9 +4,11 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/package-offline-server.sh [--profiles <list>] <version> <output-dir>
+  scripts/package-offline-server.sh [--arch <amd64|arm64>] [--profiles <list>] <version> <output-dir>
 
 Options:
+  --arch <arch>       Target Linux CPU architecture (default: amd64, or DSMATRIX_OFFLINE_ARCH env).
+                      Supported values: amd64, arm64.
   --profiles <list>   Comma-separated profiles to bundle into images.tar
                       (default: core, or DSMATRIX_OFFLINE_PROFILES env).
                       Supported values: core, web, runner, browser, im, all.
@@ -14,11 +16,13 @@ Options:
 
 Examples:
   scripts/package-offline-server.sh 2.3.0 dist/offline
-  scripts/package-offline-server.sh --profiles all 2.3.0 dist/offline
+  scripts/package-offline-server.sh --arch arm64 2.3.0 dist/offline
+  scripts/package-offline-server.sh --arch amd64 --profiles all 2.3.0 dist/offline
   scripts/package-offline-server.sh --profiles web,im 2.3.0-rc.11 dist/offline
 EOF
 }
 
+arch_raw="${DSMATRIX_OFFLINE_ARCH:-amd64}"
 profiles_raw="${DSMATRIX_OFFLINE_PROFILES:-core}"
 positional=()
 while [[ $# -gt 0 ]]; do
@@ -26,6 +30,18 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       usage
       exit 0
+      ;;
+    --arch)
+      if [[ $# -lt 2 ]]; then
+        echo "Missing value for --arch" >&2
+        exit 1
+      fi
+      arch_raw="$2"
+      shift 2
+      ;;
+    --arch=*)
+      arch_raw="${1#*=}"
+      shift
       ;;
     --profiles)
       if [[ $# -lt 2 ]]; then
@@ -70,6 +86,20 @@ if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   exit 1
 fi
 
+arch="$(echo "$arch_raw" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+case "$arch" in
+  amd64)
+    arch_label="x86-64"
+    ;;
+  arm64)
+    arch_label="ARM64"
+    ;;
+  *)
+    echo "Unsupported offline architecture: $arch_raw (allowed: amd64, arm64)" >&2
+    exit 1
+    ;;
+esac
+
 include_web=0
 include_runner=0
 include_browser=0
@@ -108,13 +138,27 @@ for raw_tok in ${profile_tokens[@]+"${profile_tokens[@]}"}; do
   esac
 done
 
+selected_profiles=()
+[[ $include_web -eq 1 ]] && selected_profiles+=(web)
+[[ $include_runner -eq 1 ]] && selected_profiles+=(runner)
+[[ $include_browser -eq 1 ]] && selected_profiles+=(browser)
+[[ $include_im -eq 1 ]] && selected_profiles+=(im)
+
+if [[ ${#selected_profiles[@]} -eq 0 ]]; then
+  bundle_suffix=""
+elif [[ ${#selected_profiles[@]} -eq 4 ]]; then
+  bundle_suffix="-full"
+else
+  bundle_suffix="-$(IFS='-'; echo "${selected_profiles[*]}")"
+fi
+
 owner="${GITHUB_REPOSITORY_OWNER:-bruc3van}"
 owner="$(echo "$owner" | tr '[:upper:]' '[:lower:]')"
 server="ghcr.io/${owner}/dsmatrix-server:$version"
 postgres=postgres:16-alpine
-server_tag="dsmatrix-offline/server:$version-amd64"
-postgres_tag=dsmatrix-offline/postgres:16-amd64
-bundle_name="DSMatrix-Server-$version-linux-amd64-offline"
+server_tag="dsmatrix-offline/server:$version-$arch"
+postgres_tag="dsmatrix-offline/postgres:16-$arch"
+bundle_name="DSMatrix-Server-$version-linux-${arch}${bundle_suffix}-offline"
 work=$(mktemp -d)
 bundle_dir="$work/$bundle_name"
 verify_dir="$work/verify/$bundle_name"
@@ -127,7 +171,7 @@ add_extra_image() {
   local name="$1"
   extra_names+=("$name")
   extra_sources+=("ghcr.io/${owner}/dsmatrix-${name}:$version")
-  extra_tags+=("dsmatrix-offline/${name}:$version-amd64")
+  extra_tags+=("dsmatrix-offline/${name}:$version-$arch")
 }
 
 if [[ $include_web -eq 1 ]]; then
@@ -156,8 +200,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker pull --platform linux/amd64 "$server"
-docker pull --platform linux/amd64 "$postgres"
+docker pull --platform "linux/$arch" "$server"
+docker pull --platform "linux/$arch" "$postgres"
 server_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$server")
 postgres_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$postgres")
 docker tag "$server" "$server_tag"
@@ -168,7 +212,7 @@ if [[ ${#extra_sources[@]} -gt 0 ]]; then
   for idx in "${!extra_sources[@]}"; do
     src_ref="${extra_sources[$idx]}"
     dst_tag="${extra_tags[$idx]}"
-    docker pull --platform linux/amd64 "$src_ref"
+    docker pull --platform "linux/$arch" "$src_ref"
     img_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$src_ref")
     extra_digests+=("$img_digest")
     docker tag "$src_ref" "$dst_tag"
@@ -176,19 +220,26 @@ if [[ ${#extra_sources[@]} -gt 0 ]]; then
 fi
 
 if docker save --help 2>&1 | grep -q -- '--platform'; then
-  docker save --platform linux/amd64 -o "$bundle_dir/images.tar" "${all_tags[@]}" \
+  docker save --platform "linux/$arch" -o "$bundle_dir/images.tar" "${all_tags[@]}" \
     || docker save -o "$bundle_dir/images.tar" "${all_tags[@]}"
 else
   docker save -o "$bundle_dir/images.tar" "${all_tags[@]}"
 fi
 
-sed "s/__VERSION__/$version/g" deploy/offline/compose.yaml > "$bundle_dir/compose.yaml"
 sed \
   -e "s/__VERSION__/$version/g" \
+  -e "s/__ARCH__/$arch/g" \
+  deploy/offline/compose.yaml > "$bundle_dir/compose.yaml"
+sed \
+  -e "s/__VERSION__/$version/g" \
+  -e "s/__ARCH__/$arch/g" \
+  -e "s/__ARCH_LABEL__/$arch_label/g" \
+  -e "s/__BUNDLE_NAME__/$bundle_name/g" \
   -e "s/__OWNER__/$owner/g" \
   -e "s/__SERVER_DIGEST__/${server_digest##*sha256:}/g" \
   -e "s/__POSTGRES_DIGEST__/${postgres_digest##*sha256:}/g" \
   -e 's|\.\./\.\./docs/images/||g' \
+  -e 's|\.\./\.\./docs/environment-variables\.zh\.md|environment-variables.zh.md|g' \
   deploy/offline/README.zh.md > "$bundle_dir/README.zh.md"
 
 if [[ ${#extra_names[@]} -gt 0 ]]; then
@@ -201,24 +252,31 @@ if [[ ${#extra_names[@]} -gt 0 ]]; then
   } >> "$bundle_dir/README.zh.md"
 fi
 
-cp deploy/offline/.env.example docs/images/dsmatrix-deployment.png "$bundle_dir/"
+cp deploy/offline/.env.example docs/images/dsmatrix-deployment.png docs/environment-variables.zh.md "$bundle_dir/"
 tar -C "$work" -czf "$output/$bundle_name.tar.gz" "$bundle_name"
 
-# 独立验证归档解压、无本地 tag 条件下的 docker load 与宿主机端口健康检查。
+# 独立验证归档解压、无本地 tag 条件下的 docker load、镜像架构核验与本机健康检查。
 docker rmi -f "${all_tags[@]}"
 tar -C "$work/verify" -xzf "$output/$bundle_name.tar.gz"
 cd "$verify_dir"
 test -f dsmatrix-deployment.png
-if grep -Eq '\.\./\.\./docs/images/|__[A-Z0-9_]+__' README.zh.md; then
+test -f environment-variables.zh.md
+if grep -Eq '\.\./\.\./docs/|__[A-Z0-9_]+__' README.zh.md; then
   echo "Offline README.zh.md still contains unresolved asset paths or placeholders" >&2
   exit 1
 fi
-docker load -i images.tar
-if [[ ${#extra_tags[@]} -gt 0 ]]; then
-  for tag in "${extra_tags[@]}"; do
-    docker image inspect "$tag" >/dev/null
-  done
+if grep -Eq '__[A-Z0-9_]+__' compose.yaml; then
+  echo "Offline compose.yaml still contains unresolved placeholders" >&2
+  exit 1
 fi
+docker load -i images.tar
+for tag in "${all_tags[@]}"; do
+  loaded_arch=$(docker image inspect --format '{{.Architecture}}' "$tag")
+  if [[ "$loaded_arch" != "$arch" ]]; then
+    echo "Loaded image $tag has unexpected architecture: $loaded_arch (expected $arch)" >&2
+    exit 1
+  fi
+done
 check_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 sed "s/^DSMATRIX_LOCAL_PORT=.*/DSMATRIX_LOCAL_PORT=${check_port}/" .env.example > .env
 printf 'DSMATRIX_SERVER_SECRET=%s\nDSMATRIX_BOOTSTRAP_TOKEN=%s\nPOSTGRES_PASSWORD=%s\n' \
@@ -236,6 +294,18 @@ for raw in Path('.env').read_text().splitlines():
     seen.add(key)
 PY
 compose=(env DSMATRIX_CONTAINER_PREFIX=dsmatrix-release-check docker compose --project-name dsmatrix-release-check --env-file "$verify_dir/.env" -f "$verify_dir/compose.yaml")
-"${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120
-curl -fsS "http://127.0.0.1:${check_port}/healthz" \
-  | python3 -c 'import json, sys; assert json.load(sys.stdin) == {"ok": True, "version": sys.argv[1]}' "$version"
+"${compose[@]}" config >/dev/null
+
+host_machine="$(uname -m)"
+host_arch=""
+case "$host_machine" in
+  x86_64|amd64) host_arch="amd64" ;;
+  aarch64|arm64) host_arch="arm64" ;;
+esac
+if [[ "$host_arch" == "$arch" ]]; then
+  "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120
+  curl -fsS "http://127.0.0.1:${check_port}/healthz" \
+    | python3 -c 'import json, sys; assert json.load(sys.stdin) == {"ok": True, "version": sys.argv[1]}' "$version"
+else
+  echo "Cross-architecture bundle ($arch on host $host_machine): verified archive, compose config, and loaded image architectures; skipped native container boot."
+fi

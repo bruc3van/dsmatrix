@@ -211,7 +211,7 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
 
   async function uploadAssetFromStream(
     req: IncomingMessage,
-    params: { version: unknown; platform: unknown; filename?: string; notes?: string },
+    params: { version: unknown; platform: unknown; filename?: string; notes?: string; idleTimeoutMs?: number },
     uploadedBy: string,
   ): Promise<HostedClientAsset> {
     let version: string
@@ -241,19 +241,46 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
     const tmpPath = join(dir, '.tmp-' + randomBytes(8).toString('hex') + '.bin')
     const out = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
     const hash = createHash('sha256')
+    const idleTimeoutMs = params.idleTimeoutMs ?? 120_000
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer)
+        idleTimer = undefined
+      }
+    }
     let sizeBytes = 0
     const meter = new Transform({
       transform(rawChunk, _encoding, callback) {
+        armIdleTimer()
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array)
         sizeBytes += chunk.length
         if (sizeBytes > config.clientReleaseMaxBytes) {
+          clearIdleTimer()
           callback(new HttpError(413, 'package_too_large', 'client installer exceeds configured maximum size'))
           return
         }
         hash.update(chunk)
         callback(null, chunk)
       },
+      flush(callback) {
+        clearIdleTimer()
+        callback()
+      },
+      destroy(err, callback) {
+        clearIdleTimer()
+        callback(err)
+      },
     })
+    const armIdleTimer = (): void => {
+      clearIdleTimer()
+      if (idleTimeoutMs <= 0) return
+      idleTimer = setTimeout(() => {
+        meter.destroy(new HttpError(408, 'upload_timeout', 'upload stream stalled'))
+      }, idleTimeoutMs)
+      idleTimer.unref()
+    }
+    armIdleTimer()
 
     let movedToFinal = false
     try {

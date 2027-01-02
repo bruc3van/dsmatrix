@@ -4,9 +4,8 @@ import { retryTransaction } from '../db.ts'
 import { type Context, HttpError, readBuffer, readJson, readMultipart, redirect, type Router, sendJson } from '../http.ts'
 import { isValidPackageName } from '../market.ts'
 import { tenantPluginRegistry } from '../store.ts'
+import { streamHostedBinaryAsset } from '../stream-asset.ts'
 import type { ProfileSpec } from '@dsmatrix/protocol'
-import { open } from 'node:fs/promises'
-import { pipeline } from 'node:stream/promises'
 
 export function registerMarketRoutes(router: Router, app: AppContext): void {
   const { config, db, revisionNotifier, store, market, runtimePacks } = app
@@ -399,46 +398,17 @@ export function registerMarketRoutes(router: Router, app: AppContext): void {
   router.get('/v1/runtime-packs/:sha256/:filename', async (ctx) => {
     const resolved = await runtimePacks.resolveDownload(ctx.params['sha256'] ?? '')
     if (resolved === undefined) throw new HttpError(404, 'runtime_pack_not_found')
-    let fh: Awaited<ReturnType<typeof open>>
-    try {
-      fh = await open(resolved.filePath, 'r')
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        throw new HttpError(404, 'runtime_pack_not_found')
-      }
-      throw err
-    }
-    let closedByStream = false
-    try {
-      const fileStat = await fh.stat()
-      const etag = '"' + resolved.sha256 + '"'
-      ctx.res.setHeader('etag', etag)
-      ctx.res.setHeader('cache-control', 'public, max-age=31536000, immutable')
-      if (ctx.req.headers['if-none-match'] === etag) {
-        ctx.res.writeHead(304)
-        ctx.res.end()
-        return
-      }
-      const safeHeaderFilename = resolved.filename.replace(/["\\\r\n]/g, '_')
-      ctx.res.writeHead(200, {
-        'content-type': 'application/zip',
-        'content-length': String(fileStat.size),
-        'content-disposition': `attachment; filename="${safeHeaderFilename}"`,
-      })
-      if (ctx.method === 'HEAD') {
-        ctx.res.end()
-        return
-      }
-      closedByStream = true
-      await pipeline(fh.createReadStream(), ctx.res)
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code
-      if (code !== 'ERR_STREAM_PREMATURE_CLOSE' && code !== 'ECONNRESET' && code !== 'EPIPE') {
-        console.warn('[server] runtime pack stream error:', err instanceof Error ? err.message : String(err))
-      }
-    } finally {
-      if (!closedByStream) await fh.close().catch(() => undefined)
-    }
+    await streamHostedBinaryAsset(
+      ctx,
+      app,
+      { ...resolved, contentType: 'application/zip' },
+      {
+        applyLimits: true,
+        cacheControl: 'public, max-age=31536000, immutable',
+        notFoundCode: 'runtime_pack_not_found',
+        logLabel: 'runtime pack',
+      },
+    )
   })
 
   router.get('/admin/api/runtime-packs', async (ctx) => {

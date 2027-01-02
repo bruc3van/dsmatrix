@@ -231,7 +231,11 @@ export function createProExtension(): ProExtensionHooks {
     const targets = new Set<Electron.Session>([session.defaultSession, ...shared.managedSessions])
     await Promise.all([...targets].map((sess) => applySessionProxy(sess, mode, settings.networkProxyUrl)))
     if (mode !== 'system') return undefined
-    const raw = await session.defaultSession.resolveProxy('https://registry.npmjs.org').catch(() => '')
+    const proxyProbeUrl = enterprise.active()
+      ? (enterprise.serverUrl() ?? enterprise.managedUpdates()?.feedUrl ?? enterprise.managedPlugins()?.registry)
+      : 'https://registry.npmjs.org'
+    if (proxyProbeUrl === undefined) return undefined
+    const raw = await session.defaultSession.resolveProxy(proxyProbeUrl).catch(() => '')
     return parseElectronProxyResult(raw)
   }
 

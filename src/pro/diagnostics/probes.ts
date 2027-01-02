@@ -201,6 +201,53 @@ async function probeOnce(
   }
 }
 
+export interface DesktopManagedProbeUrlsInput {
+  readonly enterpriseActive: boolean
+  readonly enterpriseMode?: string
+  readonly managedUpdateFeedUrl?: string
+  readonly managedPluginRegistry?: string
+  readonly managedPluginFallbackRegistries?: readonly string[]
+  readonly personalRegistryMode: 'auto' | 'official' | 'npmmirror' | 'custom'
+  readonly personalRegistryUrl?: string
+}
+
+export function resolveDesktopManagedProbeUrls(input: DesktopManagedProbeUrlsInput): {
+  readonly updateFeedUrl?: string
+  readonly pluginRegistryUrl?: string
+} {
+  let updateFeedUrl: string | undefined
+  if (input.managedUpdateFeedUrl !== undefined && input.managedUpdateFeedUrl !== '') {
+    updateFeedUrl = input.managedUpdateFeedUrl
+  } else if (!(input.enterpriseActive && input.enterpriseMode === 'file')) {
+    updateFeedUrl = 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json'
+  }
+
+  let pluginRegistryUrl: string | undefined
+  if (input.enterpriseActive) {
+    if (input.managedPluginRegistry !== undefined && input.managedPluginRegistry !== '') {
+      pluginRegistryUrl = input.managedPluginRegistry
+    } else if (Array.isArray(input.managedPluginFallbackRegistries)) {
+      pluginRegistryUrl = input.managedPluginFallbackRegistries.find(url => url.trim() !== '')
+    } else {
+      pluginRegistryUrl = input.personalRegistryMode === 'official'
+        ? 'https://registry.npmjs.org'
+        : input.personalRegistryMode === 'custom' && input.personalRegistryUrl !== undefined
+          ? input.personalRegistryUrl
+          : 'https://registry.npmmirror.com'
+    }
+  } else {
+    pluginRegistryUrl = input.personalRegistryMode === 'official'
+      ? 'https://registry.npmjs.org'
+      : input.personalRegistryMode === 'custom' && input.personalRegistryUrl !== undefined
+        ? input.personalRegistryUrl
+        : 'https://registry.npmmirror.com'
+  }
+  return {
+    ...(updateFeedUrl !== undefined ? { updateFeedUrl } : {}),
+    ...(pluginRegistryUrl !== undefined ? { pluginRegistryUrl } : {}),
+  }
+}
+
 export async function runConnectivityProbes(options: RunConnectivityProbesOptions): Promise<DiagnosticsProbeResult[]> {
   const fetchImpl = options.fetchImpl ?? fetch
   const lookupImpl = options.lookupImpl ?? dnsLookup

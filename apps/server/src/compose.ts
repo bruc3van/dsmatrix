@@ -25,6 +25,7 @@ import {
 } from '@dsmatrix/protocol'
 import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
 import { buildDesiredKnowledgeConfig } from './compose-knowledge.ts'
+import { buildBasePluginsSpec, finalizeMergedPluginsSpec } from './compose-plugins.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
@@ -34,7 +35,7 @@ import { hasMaskedMcpSecrets } from './mcp-credentials.ts'
 import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import type { CatalogModel } from './metering.ts'
 import type { SecurityStore } from './security-store.ts'
-import { tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type TenantRecord, type User } from './store.ts'
+import { defaultClientUpdateModeFor, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type TenantRecord, type User } from './store.ts'
 import type { WebWorkspaceStore } from './web-workspace-store.ts'
 
 /** Reissue a gateway key this long before it expires. */
@@ -43,15 +44,6 @@ const RENEW_BEFORE_MS = GATEWAY_KEY_RENEW_BEFORE_MS
 
 /** Stands in for the key in a preview: keys exist per device and are never shown. */
 const PREVIEW_KEY = 'issued-per-device'
-const PUBLIC_FALLBACK_REGISTRIES = ['https://registry.npmjs.org/', 'https://registry.npmmirror.com/']
-
-function dedupeStrings(items: readonly (string | undefined)[]): string[] {
-  const out: string[] = []
-  for (const item of items) {
-    if (typeof item === 'string' && item !== '' && !out.includes(item)) out.push(item)
-  }
-  return out
-}
 
 /** Headers/env often carry tokens, but names alone are not proof; recognise either a sensitive key or a secret-shaped value. */
 function looksLikeMcpSecret(key: string, value: string): boolean {
@@ -465,7 +457,8 @@ export function createComposer(
     // wins, and its blocked plugins only add to the market's.
     const fromMarket = market === undefined ? undefined : await market.forPerson(person, scope)
     const orgPluginSettings = tenantPluginRegistry(tenant)
-    const orgUpdatePolicy = tenantClientUpdatePolicy(tenant)
+    const intranetMode = config.outboundPolicy === 'intranet'
+    const orgUpdatePolicy = tenantClientUpdatePolicy(tenant, { defaultMode: defaultClientUpdateModeFor(config.outboundPolicy) })
     const publicBase = config.publicUrl.replace(/\/$/, '')
     const base: ProfileSpec = {}
     if (orgUpdatePolicy.mode === 'hosted') {
@@ -490,14 +483,8 @@ export function createComposer(
       }
       if (Object.keys(updates).length > 0) base.updates = updates
     }
-    if (fromMarket !== undefined || orgPluginSettings.registry !== undefined || orgPluginSettings.fallbackRegistries !== undefined) {
-      const plugins: NonNullable<ProfileSpec['plugins']> = {}
-      if (fromMarket?.indexUrl !== undefined) plugins.indexes = [fromMarket.indexUrl]
-      if (fromMarket !== undefined && fromMarket.blocked.length > 0) plugins.blocked = fromMarket.blocked
-      if (orgPluginSettings.registry !== undefined) plugins.registry = orgPluginSettings.registry
-      if (orgPluginSettings.fallbackRegistries !== undefined) plugins.fallbackRegistries = orgPluginSettings.fallbackRegistries
-      if (Object.keys(plugins).length > 0) base.plugins = plugins
-    }
+    const basePlugins = buildBasePluginsSpec({ fromMarket, orgPluginSettings, intranetMode })
+    if (basePlugins !== undefined) base.plugins = basePlugins
     if (fromMarket !== undefined) {
       if (fromMarket.skills.length > 0) base.skills = fromMarket.skills
       if (fromMarket.mcp.length > 0) base.mcp = fromMarket.mcp
@@ -522,62 +509,7 @@ export function createComposer(
       for (const entry of inlineSkills ?? []) skills.push(entry)
       return { ...spec, ...mcp.length > 0 && { mcp }, ...skills.length > 0 && { skills } }
     })])
-    if (!includePluginPolicies && merged.plugins?.required !== undefined) {
-      const legacyRequired = merged.plugins.required
-        .filter(plugin => plugin.policy !== 'manual')
-        .map(({ name, spec }) => ({ name, spec }))
-      if (legacyRequired.length > 0) merged.plugins.required = legacyRequired
-      else delete merged.plugins.required
-      if (Object.keys(merged.plugins).length === 0) delete merged.plugins
-    }
-    if (fromMarket !== undefined) {
-      const hostedUrl = fromMarket.registryUrl
-      const required = merged.plugins?.required ?? []
-      const needsHostedForRequired = hostedUrl !== undefined && required.some((req) => {
-        const prefix = req.name + '@'
-        if (!req.spec.startsWith(prefix)) return false
-        const version = req.spec.slice(prefix.length)
-        return fromMarket.hostedNames.has(req.name) && fromMarket.hostedVersions.get(req.name)?.has(version) === true
-      })
-      const requiredCustomRegistries = dedupeStrings(required.map(req => fromMarket.approvedRegistries.get(req.name)))
-      if (needsHostedForRequired && hostedUrl !== undefined) {
-        merged.plugins ??= {}
-        if (merged.plugins.registry === undefined) {
-          merged.plugins.registry = hostedUrl
-          merged.plugins.fallbackRegistries = (
-            merged.plugins.fallbackRegistries === undefined
-              ? dedupeStrings([...requiredCustomRegistries, ...PUBLIC_FALLBACK_REGISTRIES])
-              : dedupeStrings([...merged.plugins.fallbackRegistries, ...requiredCustomRegistries])
-          ).filter(url => url !== hostedUrl)
-        } else if (merged.plugins.registry === orgPluginSettings.registry) {
-          const prevRegistry = merged.plugins.registry
-          merged.plugins.registry = hostedUrl
-          merged.plugins.fallbackRegistries = dedupeStrings([
-            prevRegistry,
-            ...(merged.plugins.fallbackRegistries ?? []),
-            ...requiredCustomRegistries,
-          ]).filter(url => url !== hostedUrl)
-        } else {
-          const primary = merged.plugins.registry
-          merged.plugins.fallbackRegistries = dedupeStrings([
-            hostedUrl,
-            ...(merged.plugins.fallbackRegistries ?? []),
-            ...requiredCustomRegistries,
-          ]).filter(url => url !== primary)
-        }
-      } else if (requiredCustomRegistries.length > 0) {
-        merged.plugins ??= {}
-        if (merged.plugins.registry === undefined && merged.plugins.fallbackRegistries === undefined) {
-          merged.plugins.fallbackRegistries = dedupeStrings([...requiredCustomRegistries, ...PUBLIC_FALLBACK_REGISTRIES])
-        } else {
-          const primary = merged.plugins.registry
-          merged.plugins.fallbackRegistries = dedupeStrings([
-            ...(merged.plugins.fallbackRegistries ?? []),
-            ...requiredCustomRegistries,
-          ]).filter(url => url !== primary)
-        }
-      }
-    }
+    finalizeMergedPluginsSpec(merged, { fromMarket, orgPluginSettings, includePluginPolicies, intranetMode })
     // Managed MCP arrived after protocol 2 clients. Those clients validate the
     // document closed-world and would reject every setting if this optional key
     // were present, so the server strips the section for them per device.

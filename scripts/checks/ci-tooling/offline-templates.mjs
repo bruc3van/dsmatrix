@@ -24,6 +24,8 @@ export function runOfflineTemplateChecks(rootDir) {
   const offlineReadme = readFileSync(join(rootDir, 'deploy', 'offline', 'README.zh.md'), 'utf8')
   assert.ok(offlineReadme.includes('--profile im'), 'deploy/offline/README.zh.md must document --profile im')
   assert.ok(offlineReadme.includes('dsmatrix-im-gateway:__VERSION__'), 'deploy/offline/README.zh.md must document dsmatrix-im-gateway image')
+  assert.ok(offlineReadme.includes('__BUNDLE_NAME__'), 'deploy/offline/README.zh.md must use __BUNDLE_NAME__ placeholder for multi-arch bundles')
+  assert.ok(offlineReadme.includes('environment-variables.zh.md'), 'deploy/offline/README.zh.md must reference bundled environment-variables.zh.md')
 
   for (const rel of ['deploy/.env.example', 'deploy/offline/.env.example']) {
     const envText = readFileSync(join(rootDir, rel), 'utf8')
@@ -66,9 +68,13 @@ export function runOfflineTemplateChecks(rootDir) {
     const helpRes = spawnSync(bashBin, [pkgScriptPath, '--help'], { encoding: 'utf8' })
     assert.equal(helpRes.status, 0, `package-offline-server.sh --help failed: ${helpRes.stderr}`)
     assert.ok(helpRes.stdout.includes('--profiles'), 'package-offline-server.sh --help must document --profiles')
+    assert.ok(helpRes.stdout.includes('--arch'), 'package-offline-server.sh --help must document --arch')
     const badVer = spawnSync(bashBin, [pkgScriptPath, 'not-a-semver', '/tmp/unused-out'], { encoding: 'utf8' })
     assert.notEqual(badVer.status, 0, 'package-offline-server.sh must reject invalid semver')
     assert.ok(badVer.stderr.includes('Invalid version'), `expected invalid version message, got: ${badVer.stderr}`)
+    const badArch = spawnSync(bashBin, [pkgScriptPath, '--arch', 'riscv64', '2.3.0', '/tmp/unused-out'], { encoding: 'utf8' })
+    assert.notEqual(badArch.status, 0, 'package-offline-server.sh must reject unsupported architecture')
+    assert.ok(badArch.stderr.includes('Unsupported offline architecture'), `expected unsupported arch message, got: ${badArch.stderr}`)
     const badProf = spawnSync(bashBin, [pkgScriptPath, '--profiles', 'bogus', '2.3.0', '/tmp/unused-out'], { encoding: 'utf8' })
     assert.notEqual(badProf.status, 0, 'package-offline-server.sh must reject unsupported profile')
     assert.ok(badProf.stderr.includes('Unsupported offline profile'), `expected unsupported profile message, got: ${badProf.stderr}`)
@@ -78,4 +84,36 @@ export function runOfflineTemplateChecks(rootDir) {
     })
     assert.equal(emptyProf.stderr.includes('unbound variable'), false, `empty --profiles must not hit unbound variable: ${emptyProf.stderr}`)
   }
+
+  // Verify publish-r2-release.py multi-arch server bundle preparation and feed URL population.
+  const r2Py = spawnSync(
+    process.platform === 'win32' ? 'python' : 'python3',
+    [
+      '-B',
+      '-c',
+      `
+import importlib.util, pathlib, sys, tempfile
+spec = importlib.util.spec_from_file_location('publish_r2_release', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+with tempfile.TemporaryDirectory() as td:
+    d = pathlib.Path(td)
+    (d / 'DSMatrix-Server-2.3.1-linux-amd64-offline.tar.gz').write_bytes(b'amd64-payload')
+    (d / 'DSMatrix-Server-2.3.1-linux-arm64-offline.tar.gz').write_bytes(b'arm64-payload')
+    rev, files, checks, feed = mod.prepare_server_release('2.3.1', d)
+    assert len(rev) == 64
+    assert 'DSMatrix-Server-2.3.1-linux-amd64-offline.tar.gz' in files
+    assert 'DSMatrix-Server-2.3.1-linux-arm64-offline.tar.gz' in files
+    assert 'SHA256SUMS.txt' in files
+    assert set(feed['platforms'].keys()) == {'linux-amd64', 'linux-arm64'}
+    mod.populate_server_feed_urls(feed, 'server/console-v2.3.1/' + rev[:16])
+    assert feed['url'].endswith('DSMatrix-Server-2.3.1-linux-amd64-offline.tar.gz')
+    assert feed['platforms']['linux-arm64']['url'].endswith('DSMatrix-Server-2.3.1-linux-arm64-offline.tar.gz')
+    assert feed['sha256sumsUrl'].endswith('/SHA256SUMS.txt')
+`,
+      join(rootDir, 'scripts', 'publish-r2-release.py'),
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(r2Py.status, 0, `publish-r2-release.py multi-arch check failed:\n${r2Py.stdout}\n${r2Py.stderr}`)
 }

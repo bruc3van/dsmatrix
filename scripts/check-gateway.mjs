@@ -797,7 +797,7 @@ try {
     })
     const idleApp = await createApp({ config: idleConfig, db: await openDb('sqlite:' + join(work, 'idle-server.sqlite')) })
     try {
-      assert.equal(idleApp.server.requestTimeout, 300_000, 'HTTP server requestTimeout stays explicit and >= headersTimeout')
+      assert.equal(idleApp.server.requestTimeout, 1_800_000, 'HTTP server requestTimeout stays explicit and >= headersTimeout')
       const idleBase = await idleApp.listen()
       idleConfig.publicUrl = idleBase
       const idleLogin = await fetch(idleBase + '/admin/api/session', { method: 'POST', body: JSON.stringify({ token: 'idle-bootstrap' }) })

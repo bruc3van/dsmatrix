@@ -59,8 +59,54 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          bash scripts/package-offline-server.sh "${RELEASE_TAG#console-v}" assets
+          VERSION="${RELEASE_TAG#console-v}"
+          OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          mkdir -p assets
+          RELEASE_ASSETS="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          has_release_asset() {
+            grep -Fxq "$1" <<< "$RELEASE_ASSETS"
+          }
+
+          DOWNLOADED_ARCHIVES=()
+          for arch in amd64 arm64; do
+            pkg="DSMatrix-Server-${VERSION}-linux-${arch}-offline.tar.gz"
+            if has_release_asset "$pkg"; then
+              gh release download "$RELEASE_TAG" --dir assets --pattern "$pkg"
+              DOWNLOADED_ARCHIVES+=("$pkg")
+            fi
+          done
+
+          if [[ ${#DOWNLOADED_ARCHIVES[@]} -gt 0 ]] && has_release_asset "SHA256SUMS.txt"; then
+            gh release download "$RELEASE_TAG" --dir assets --pattern "SHA256SUMS.txt"
+            for pkg in "${DOWNLOADED_ARCHIVES[@]}"; do
+              LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?(\./)?${pkg}$" assets/SHA256SUMS.txt || true)"
+              if [[ -z "$LINE" ]]; then
+                echo "Release SHA256SUMS.txt is missing entry for downloaded archive: $pkg" >&2
+                exit 1
+              fi
+              (cd assets && printf '%s\n' "$LINE" | sha256sum -c -)
+            done
+          fi
+
+          NEED_AMD64=0
+          NEED_ARM64=0
+          [[ ! -f "assets/DSMatrix-Server-${VERSION}-linux-amd64-offline.tar.gz" ]] && NEED_AMD64=1
+          [[ ! -f "assets/DSMatrix-Server-${VERSION}-linux-arm64-offline.tar.gz" ]] && NEED_ARM64=1
+
+          if [[ "$NEED_AMD64" -eq 1 || "$NEED_ARM64" -eq 1 ]]; then
+            echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fi
+          if [[ "$NEED_AMD64" -eq 1 ]]; then
+            bash scripts/package-offline-server.sh --arch amd64 "$VERSION" assets
+          fi
+          if [[ "$NEED_ARM64" -eq 1 ]]; then
+            MANIFEST_INFO="$(docker buildx imagetools inspect "ghcr.io/${OWNER_LOWER}/dsmatrix-server:${VERSION}")"
+            if grep -q "linux/arm64" <<< "$MANIFEST_INFO"; then
+              bash scripts/package-offline-server.sh --arch arm64 "$VERSION" assets
+            else
+              echo "Skipping arm64 offline bundle: ghcr.io/${OWNER_LOWER}/dsmatrix-server:${VERSION} does not publish linux/arm64" >&2
+            fi
+          fi
       - name: 上传并验证镜像 / Upload and verify mirror
         shell: bash
         env:

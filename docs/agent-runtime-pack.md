@@ -83,6 +83,29 @@
 - **状态上报（`buildDeviceAgentRuntimeReport`）**：向服务端上报 `pythonKind`（`bundled` / `local` / `placeholder` / `missing`）、`pythonVersion`、`installedVersion`、`bundledVersion`、`mode`、`trust`（企业自定义包为 `org-pinned`，内置四平台有效包为 `official-signed`）、`integrity`（`ok` / `none`）与 `officeLibraries`（`ready` / `partial` / `unavailable` / `unknown`），并在管理控制台「终端与工作区 → 本机设备」（`#/devices`）列表与详情抽屉中呈现运行时策略与办公库状态。
 - **旧版残留清理**：`inspectLegacyAgentRuntime` 与 `cleanupLegacyAgentRuntime` 检测早期版本遗留的 `<clientHome>/runtimes/agent/` 目录，在设置页提供一键清理释放磁盘空间。
 
+### 4.4 官方打包与签名校验脚本（`package-agent-runtime`）
+
+企业需要制作自定义运行时包并上传至控制台时，可使用仓库内置打包工具 `pnpm run package:agent-runtime`（实现位于 [scripts/package-agent-runtime.mjs](../scripts/package-agent-runtime.mjs)）。该工具从已就绪的 `primary-runtime` 目录流式生成符合客户端防逃逸与清单规范的 `.zip` 归档，自动生成 `dsmatrix/agent-runtime-manifest` 清单（支持可选 Ed25519 私钥签名），并在写入目标路径前自动使用客户端同源校验逻辑（`inspectZipArchiveMetadata` + `readRuntimeManifestFromZip`）完成自检：
+
+```bash
+# 生成未签名企业自托管运行时包（控制台通过 SHA-256 绑定下发）
+pnpm run package:agent-runtime -- \
+  --runtime-dir /path/to/primary-runtime \
+  --platform linux-x64 \
+  --runtime-version 2.3.0-r1 \
+  --out ./dist/agent-runtime-linux-x64-2.3.0-r1.zip
+
+# 可选：使用 Ed25519 私钥文件签名清单并输出自检后的 ZIP 与 SHA-256（自动派生规范 ed25519:... keyId）
+pnpm run package:agent-runtime -- \
+  --runtime-dir /path/to/primary-runtime \
+  --platform mac-arm64 \
+  --runtime-version 2.3.0-r1 \
+  --signing-key-file ./runtime-signing-key.pem \
+  --out ./dist/agent-runtime-mac-arm64-2.3.0-r1.zip
+```
+
+常用参数说明：`--python-version` 可覆盖自动探测的 Python 版本；`--out-dir` 可指定默认输出目录（默认 `dist/runtime-packs`）；`--key-id` 可选用于校验私钥对应的规范 `ed25519:...` 密钥标识；`--verify-official-keys` 断言签名密钥属于 `AGENT_RUNTIME_PUBLIC_KEYS`。上传后的包经服务端 `/v1/runtime-packs/:sha256/:filename` 分发，同样具备 HTTP `Range` 断点续传、`ETag` 304 协商及下载并发/限速保护。
+
 ---
 
 ## 5. 已知边界与维护约束
@@ -102,7 +125,7 @@
    - 在有本机 Python 3.10+ 的机器上验证个人模式 `local-first` / `bundled` 切换及 `desktop-agent-runtime.patch.yml` 写入/清理；构造 `<clientHome>/runtimes/agent/` 残留目录后验证设置页一键清理。
 2. **企业托管与四平台自定义包**
    - 在 `win-x64` / `mac-arm64` / `mac-x64` / `linux-x64` 加入服务端（默认 `bundled`），在控制台「终端与工作区 → 本机设备」（`#/devices`）核对 `pythonKind: bundled`、`trust: official-signed`、`integrity: ok` 与 `officeLibraries: ready`；切至 `local-first` 时验证端侧可按需启用内置共存。
-   - 在「终端与工作区 → 版本与升级」（`#/updates`）上传合法 `.zip`/`.tar.gz` 绑定场景包并验证 `<clientHome>/runtimes/custom-agent/` 激活与 `trust: org-pinned`；用错误 SHA-256 或越界路径/符号链接归档执行负向拒绝验证。
+   - 在「终端与工作区 → 版本与升级」（`#/updates`）上传经 `pnpm run package:agent-runtime` 打包的合法 `.zip`（或兼容 `.tar.gz`）绑定场景包并验证 `<clientHome>/runtimes/custom-agent/` 激活与 `trust: org-pinned`；用错误 SHA-256 或越界路径/符号链接归档执行负向拒绝验证。
    - 用 `v2.1.3`（`PROTOCOL_VERSION = 12`）客户端连接配置了 `mac-x64` / `linux-x64` 包的 `console-v2.3.0` 服务端，验证向下兼容裁剪无报错。
 3. **分平台环境专项**
    - **Windows x64（无本机 Python）**：全程不触发 Microsoft Store `python.exe` 弹窗；`Path` 大小写下内置 Python 优先级正确；默认 `workspace-write` 沙箱下用 Python（`pandas`/`openpyxl`/`python-docx`/`reportlab`/`matplotlib`）与 Node（`docx`/`pptxgenjs`/`pdf-lib`/`sharp`）正常落盘且运行时目录只读。

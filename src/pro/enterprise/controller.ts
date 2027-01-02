@@ -850,6 +850,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return source.kind === 'file' ? source.state.updates : undefined
   }
 
+  function managedPlugins(): DesiredState['plugins'] | undefined {
+    if (!active()) return undefined
+    const cached = readCache()
+    if (cached !== undefined) return cached.state.plugins
+    return source.kind === 'file' ? source.state.plugins : undefined
+  }
+
   function agentRuntimePolicy(): DesiredState['agentRuntime'] | undefined {
     if (!active()) return undefined
     const cached = readCache()
@@ -934,7 +941,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     listRuns, getRunDetail, createRun, cancelRun, emergencyStopDeviceRuns,
     pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, uploadDeviceRunArtifact, downloadDeviceRunInputAttachment, fetchSkillBundle, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
     listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId, trustedKeys, serverUrl,
-    managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
+    managedUpdates, managedPlugins, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
     branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),
     stop,

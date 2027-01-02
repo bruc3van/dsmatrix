@@ -73,6 +73,8 @@ export const ENV_CATALOG: readonly EnvVarSpec[] = [
   spec('DSMATRIX_ALLOWED_PRIVATE_HOSTS', 'server', 'network_tls', '空', '按 host 或 host:port 精确放行内网出站目标（逗号分隔，始终拦截云元数据）', 'Comma-separated private host or host:port allowlist (metadata always blocked)'),
   spec('DSMATRIX_ALLOW_PRIVATE_ENDPOINTS', 'server', 'network_tls', '0', '兼容全量放行私网出站开关（等价于 DSMATRIX_OUTBOUND_POLICY=allow-all）', 'Legacy flag enabling allow-all private outbound mode (0/1)', { rangeOrFormat: '0 | 1' }),
   spec('DSMATRIX_TLS_CA_FILE', 'server', 'network_tls', '空', '企业私有根 CA PEM 路径，同时作用于服务端出站 HTTPS 与客户端 /v1/tls-ca 引导', 'Path to private root CA PEM used for server outbound HTTPS and client /v1/tls-ca'),
+  spec('DSMATRIX_TRUST_PROXY', 'server', 'network_tls', 'off', '可信反向代理策略，决定是否从 X-Forwarded-For / X-Real-IP 解析真实客户端 IP 用于认证限流（off / loopback / private / 逗号分隔 IPv4 或 IPv6 IP 与 CIDR）', 'Trusted reverse-proxy policy for extracting client IP from X-Forwarded-For / X-Real-IP (off, loopback, private, or comma-separated IPv4/IPv6 IP or CIDR)', { rangeOrFormat: 'off | loopback | private | IP/CIDR,...' }),
+  spec('DSMATRIX_REQUEST_TIMEOUT_MS', 'server', 'network_tls', '1800000', 'HTTP 服务端单次请求总超时（毫秒，默认 30 分钟适配大体积安装包上传；0 表示不限，非 0 须 >= 70000）', 'HTTP server total request timeout in milliseconds for large uploads (0 disables; non-zero >= 70000)', { rangeOrFormat: '0 | 70000–2147483647' }),
 
   // ==================== Server: Auth, Identity, OIDC & Directory ====================
   spec('DSMATRIX_BOOTSTRAP_TOKEN', 'server', 'auth_identity', '空', '首次初始化控制台一次性引导令牌（首位正式管理员登录后自动失效）', 'One-time bootstrap token for initial Console setup', { sensitive: true }),

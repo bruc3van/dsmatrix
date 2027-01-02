@@ -911,9 +911,9 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
 {
   const offlineCompose = readFileSync(join(ROOT_DIR, 'deploy', 'offline', 'compose.yaml'), 'utf8')
   assert.ok(offlineCompose.includes('DSMATRIX_VIRTUAL_DESKTOP_IMAGE'), 'deploy/offline/compose.yaml must expose DSMATRIX_VIRTUAL_DESKTOP_IMAGE')
-  assert.ok(offlineCompose.includes('dsmatrix-offline/virtual-desktop:__VERSION__-amd64'), 'deploy/offline/compose.yaml must allow virtual-desktop image')
+  assert.ok(offlineCompose.includes('dsmatrix-offline/virtual-desktop:__VERSION__-__ARCH__'), 'deploy/offline/compose.yaml must allow virtual-desktop image')
   assert.ok(offlineCompose.includes('DSMATRIX_BROWSER_POOL_URL'), 'deploy/offline/compose.yaml must expose DSMATRIX_BROWSER_POOL_URL')
-  assert.ok(offlineCompose.includes('dsmatrix-offline/browser-pool:__VERSION__-amd64'), 'deploy/offline/compose.yaml must allow browser-pool image')
+  assert.ok(offlineCompose.includes('dsmatrix-offline/browser-pool:__VERSION__-__ARCH__'), 'deploy/offline/compose.yaml must allow browser-pool image')
   assert.ok(offlineCompose.includes("profiles: ['runner']"), 'deploy/offline/compose.yaml must provide optional runner profile')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.browser-pool')), 'Dockerfile.browser-pool must exist')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.browser-pool.dockerignore')), 'Dockerfile.browser-pool.dockerignore must exist')

@@ -3,6 +3,7 @@ import { hasRequiredEmailIdentityHeader } from './attributes.ts'
 import type { Auth } from './auth.ts'
 import type { AutomationStore } from './automation-store.ts'
 import type { createBrowserGateway } from './browser-gateway.ts'
+import { resolveClientIp } from './client-ip.ts'
 import type { Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
 import { safeEqual, sha256 } from './crypto.ts'
@@ -82,8 +83,8 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
     const raw = Number.parseInt(process.env['DSMATRIX_AUTH_RATE_LIMIT_PER_MIN'] ?? '', 10)
     return Number.isSafeInteger(raw) && raw > 0 ? raw : 120
   })()
-  function checkAuthLoginRateLimit(req: { socket?: { remoteAddress?: string } }): void {
-    const ip = req.socket?.remoteAddress ?? 'unknown'
+  function checkAuthLoginRateLimit(req: { socket?: { remoteAddress?: string }; headers?: Record<string, string | string[] | undefined> }): void {
+    const ip = resolveClientIp(req, config.trustProxy)
     const now = Date.now()
     const windowMs = 60_000
     const entry = authLoginIpHits.get(ip)
@@ -110,8 +111,8 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
     const raw = Number.parseInt(process.env['DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN'] ?? '', 10)
     return Number.isSafeInteger(raw) && raw > 0 ? raw : 600
   })()
-  function checkAuthTokenRateLimit(req: { socket?: { remoteAddress?: string } }): void {
-    const ip = req.socket?.remoteAddress ?? 'unknown'
+  function checkAuthTokenRateLimit(req: { socket?: { remoteAddress?: string }; headers?: Record<string, string | string[] | undefined> }): void {
+    const ip = resolveClientIp(req, config.trustProxy)
     const now = Date.now()
     const windowMs = 60_000
     const entry = authTokenIpHits.get(ip)
@@ -135,8 +136,8 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
   }
   const AUTH_POST_PATHS = new Set(['/v1/auth/password', '/v1/auth/password/change', '/v1/auth/dev', '/v1/auth/device', '/v1/auth/device/decision', '/v1/auth/web-logout'])
   const deviceCodeIpHits = new Map<string, { count: number; resetAt: number }>()
-  function checkDeviceCodeRateLimit(req: { socket?: { remoteAddress?: string } }): void {
-    const ip = req.socket?.remoteAddress ?? 'unknown'
+  function checkDeviceCodeRateLimit(req: { socket?: { remoteAddress?: string }; headers?: Record<string, string | string[] | undefined> }): void {
+    const ip = resolveClientIp(req, config.trustProxy)
     const now = Date.now()
     const windowMs = 60_000
     const entry = deviceCodeIpHits.get(ip)

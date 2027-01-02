@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseAndValidateCaPem } from '@dsmatrix/protocol'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, parseClaimMappings } from './attributes.ts'
+import { parseTrustProxy, type TrustProxyPolicy } from './client-ip.ts'
 import { extractOutboundHostPort, isCloudMetadataIp, isPrivateOrIntranetHost, parseAllowedPrivateHosts, parseOutboundPolicyMode, type OutboundPolicyMode } from './outbound-guard.ts'
 import type { DingTalkConfig } from './identity/dingtalk.ts'
 import type { FeishuConfig } from './identity/feishu.ts'
@@ -15,6 +16,8 @@ import type { DirectorySyncConfig } from './identity/sync.ts'
 import type { WeComConfig } from './identity/wecom.ts'
 
 export const DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const DEFAULT_REQUEST_TIMEOUT_MS = 1_800_000
+export const MIN_NONZERO_REQUEST_TIMEOUT_MS = 70_000
 export const DEFAULT_DB_POOL_MAX = 25
 const MAX_TIMER_DELAY_MS = 2_147_483_647
 
@@ -94,6 +97,10 @@ export interface ServerConfig {
   publicUrl: string
   /** Optional custom root CA PEM served via /v1/tls-ca and /admin/api/tls-ca.pem. */
   tlsCaPem?: string
+  /** Trusted reverse-proxy policy governing forwarded client IP extraction for auth rate limits. */
+  trustProxy: TrustProxyPolicy
+  /** Total HTTP server request timeout (ms) accommodating large binary uploads; 0 disables. */
+  requestTimeoutMs: number
   /** 32+ random bytes; encrypts stored secrets and derives cookie keys. */
   secret: string
   databaseUrl: string
@@ -395,10 +402,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   if (tenantId === '.' || tenantId === '..' || !TENANT_ID_RE.test(tenantId)) {
     throw new Error('DSMATRIX_TENANT_ID must start with an alphanumeric character and only contain A-Za-z0-9._- (max 128 chars)')
   }
+  const requestTimeoutRaw = env['DSMATRIX_REQUEST_TIMEOUT_MS']?.trim()
+  const requestTimeoutMs = (() => {
+    if (requestTimeoutRaw === undefined || requestTimeoutRaw === '') return DEFAULT_REQUEST_TIMEOUT_MS
+    const parsed = Number(requestTimeoutRaw)
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_TIMER_DELAY_MS) {
+      throw new Error('DSMATRIX_REQUEST_TIMEOUT_MS must be 0 or an integer between 70000 and ' + String(MAX_TIMER_DELAY_MS) + ': ' + requestTimeoutRaw)
+    }
+    if (parsed > 0 && parsed < MIN_NONZERO_REQUEST_TIMEOUT_MS) {
+      throw new Error('DSMATRIX_REQUEST_TIMEOUT_MS must be 0 or >= ' + String(MIN_NONZERO_REQUEST_TIMEOUT_MS) + ' (headersTimeout): ' + requestTimeoutRaw)
+    }
+    return parsed
+  })()
   const config: ServerConfig = {
     port: Number(env['PORT'] ?? 8080),
     host: env['HOST'] ?? '0.0.0.0',
     publicUrl,
+    trustProxy: parseTrustProxy(env['DSMATRIX_TRUST_PROXY']),
+    requestTimeoutMs,
     secret,
     databaseUrl,
     dbPoolMax: boundedInt(env['DSMATRIX_DB_POOL_MAX'], DEFAULT_DB_POOL_MAX, 1, 200, 'DSMATRIX_DB_POOL_MAX'),

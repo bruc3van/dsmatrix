@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### 新功能
+
+- **多架构离线部署归档与官方运行时打包工具**：`scripts/package-offline-server.sh` 新增 `--arch amd64|arm64` 支持并随归档内置完整 `environment-variables.zh.md` 手册，Console Release 与官网镜像同步自动构建并校验 `linux/amd64` 与 `linux/arm64` 双架构离线归档包及 `SHA256SUMS.txt`；新增 `pnpm run package:agent-runtime` 官方自定义 Agent 运行时包流式打包与自检工具（支持可选 Ed25519 签名）。
+- **可信反向代理来源 IP 解析与大包上传超时治理**：新增 `DSMATRIX_TRUST_PROXY`（支持 `off`、`loopback`、`private` 及 IPv4/IPv6 单地址与 CIDR 列表）用于认证与设备码限流准确提取反代后客户端真实 IP，并在运行配置页对宽泛 `private` 给出告警提示；新增 `DSMATRIX_REQUEST_TIMEOUT_MS`（默认 `1800000` ms / 30 分钟）并配合 120 秒流式停滞超时保护大体积安装包与运行时包上传。
+
+### 改进
+
+- **纯内网默认策略零公网外联**：在 `DSMATRIX_OUTBOUND_POLICY=intranet` 下，客户端升级策略默认切换为 `hosted`（仅指向组织内网更新源而非公网 GitHub），且未显式配置组织镜像时默认将客户端插件 `fallbackRegistries` 锁定为空数组，不再向客户端注入公网 npm 源。
+- **托管运行时包断点续传与下载流控**：`/v1/runtime-packs/:sha256/:filename` 接入与客户端安装包共享的流式分发引擎，支持 HTTP `Range`（`206`/`416`）、`ETag` 304 协商、`HEAD` 探测及统一的并发与限速控制。
+- **离线部署模板与反向代理文档补全**：离线 Compose 与 `.env.example` 补全私有 CA 挂载、`DSMATRIX_TRUST_PROXY`、`DSMATRIX_REQUEST_TIMEOUT_MS` 与执行面参数，并同步完善多场景 Nginx 反向代理参考配置。
+
 ### 错误修复
 
 - **修复云端工作区升降级、闲置回收与定时任务调度并发竞态**：统一工作区规格与锁定变更的串行加锁与待升档取消流程，禁止并发唤醒或闲置休眠覆盖升档中的工作区；为定时任务状态推进补充乐观版本校验，修复租约回收与任务取消并发时未补齐终止审计与状态汇总的问题，以及调度器停止时未等待手动触发周期完成的问题。

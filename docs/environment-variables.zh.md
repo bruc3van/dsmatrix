@@ -33,6 +33,8 @@
 | `DSMATRIX_ALLOWED_PRIVATE_HOSTS` | 空 | 逗号分隔 `host[:port]` | — | 精确放行指定内网出站目标（始终拦截云元数据）；`.env` 中的私网 `DSMATRIX_UPSTREAM_URL`、`LITELLM_URL`、`OIDC_ISSUER` 会隐式加入 |
 | `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS` | `0` | `0 \| 1` | — | 兼容开关；设为 `1` 等价于 `DSMATRIX_OUTBOUND_POLICY=allow-all` |
 | `DSMATRIX_TLS_CA_FILE` | 空 | PEM 文件路径 | — | 企业私有根 CA PEM 路径，同时用于服务端出站 HTTPS 与客户端 `/v1/tls-ca` 引导 |
+| `DSMATRIX_TRUST_PROXY` | `off` | `off \| loopback \| private \| IP/CIDR列表` | — | 信任前置反向代理转发头（`X-Forwarded-For` / `X-Real-IP`）的来源白名单（支持 IPv4/IPv6 单地址与 CIDR，逗号分隔）；生产环境建议填写精确代理 IP/CIDR（如 `loopback,172.16.0.0/12`），避免使用宽泛 `private` |
+| `DSMATRIX_REQUEST_TIMEOUT_MS` | `1800000` | `0` 或 `>= 70000 ms` | — | Node HTTP 服务整请求超时上限（毫秒，默认 30 分钟，适配低速内网大体积安装包与运行时包上传；`0` 表示不限制） |
 
 ### 1.3 身份认证、OIDC 与通讯录
 

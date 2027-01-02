@@ -2,8 +2,8 @@ name: dsmatrix-offline
 services:
   server-data-init:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server-data-init
-    image: dsmatrix-offline/server:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/server:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: 'no'
     user: '0:0'
@@ -24,8 +24,8 @@ services:
       - server-data:/data
   server:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server
-    image: dsmatrix-offline/server:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/server:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: unless-stopped
     read_only: true
@@ -43,12 +43,17 @@ services:
       DSMATRIX_BOOTSTRAP_TOKEN: ${DSMATRIX_BOOTSTRAP_TOKEN:-}
       DSMATRIX_DEV_LOGIN: ${DSMATRIX_DEV_LOGIN:-0}
       DSMATRIX_AUTO_PROVISION: ${DSMATRIX_AUTO_PROVISION:-0}
+      DSMATRIX_RUNTIME_PACKS_DIR: /data/runtime-packs
+      DSMATRIX_CLIENT_RELEASES_DIR: /data/client-releases
+      DSMATRIX_KNOWLEDGE_DIR: /data/knowledge-blobs
       DSMATRIX_ARTIFACTS_DIR: /data/artifact-blobs
+      DSMATRIX_TRUST_PROXY: ${DSMATRIX_TRUST_PROXY:-off}
+      DSMATRIX_REQUEST_TIMEOUT_MS: ${DSMATRIX_REQUEST_TIMEOUT_MS:-1800000}
       DSMATRIX_RUN_RETENTION_DAYS: ${DSMATRIX_RUN_RETENTION_DAYS:-90}
       DSMATRIX_ORCHESTRATOR_URL: ${DSMATRIX_ORCHESTRATOR_URL:-}
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
-      DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-dsmatrix-offline/web:__VERSION__-amd64}
-      DSMATRIX_VIRTUAL_DESKTOP_IMAGE: ${DSMATRIX_VIRTUAL_DESKTOP_IMAGE:-dsmatrix-offline/virtual-desktop:__VERSION__-amd64}
+      DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-dsmatrix-offline/web:__VERSION__-__ARCH__}
+      DSMATRIX_VIRTUAL_DESKTOP_IMAGE: ${DSMATRIX_VIRTUAL_DESKTOP_IMAGE:-dsmatrix-offline/virtual-desktop:__VERSION__-__ARCH__}
       DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS: ${DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS:-600}
       DSMATRIX_WEB_IDLE_MINUTES: ${DSMATRIX_WEB_IDLE_MINUTES:-30}
       DSMATRIX_WEB_MAX_ACTIVE: ${DSMATRIX_WEB_MAX_ACTIVE:-50}
@@ -62,12 +67,15 @@ services:
       DSMATRIX_IM_GATEWAY_TOKEN: ${DSMATRIX_IM_GATEWAY_TOKEN:-}
       DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS: ${DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS:-100}
       DATABASE_URL: postgres://dsmatrix:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/dsmatrix
+      # Optional internal root CA for self-signed HTTPS reverse proxies (mount the PEM read-only below):
+      # DSMATRIX_TLS_CA_FILE: /etc/dsmatrix/ca.pem
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     ports:
-      - '${DSMATRIX_BIND_HOST:-127.0.0.1}:${DSMATRIX_LOCAL_PORT:-8080}:8080'
+      - '${DSMATRIX_BIND_HOST:-127.0.0.1}:${DSMATRIX_PORT:-${DSMATRIX_LOCAL_PORT:-8080}}:8080'
     volumes:
       - server-data:/data
+      # - ./ca.pem:/etc/dsmatrix/ca.pem:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,8 +89,8 @@ services:
       - dsmatrix-im-net
   postgres:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-postgres
-    image: dsmatrix-offline/postgres:16-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/postgres:16-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: unless-stopped
     pids_limit: 256
@@ -104,8 +112,8 @@ services:
   orchestrator:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-orchestrator
     profiles: ['web']
-    image: dsmatrix-offline/orchestrator:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/orchestrator:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: unless-stopped
     init: true
@@ -123,7 +131,7 @@ services:
       DSMATRIX_ORCHESTRATOR_HOST: 0.0.0.0
       DSMATRIX_ORCHESTRATOR_PORT: '8091'
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
-      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-offline/web:__VERSION__-amd64,dsmatrix-offline/virtual-desktop:__VERSION__-amd64}
+      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-offline/web:__VERSION__-__ARCH__,dsmatrix-offline/virtual-desktop:__VERSION__-__ARCH__}
       DSMATRIX_CONTAINER_RUNTIME: ${DSMATRIX_CONTAINER_RUNTIME:-runc}
       DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES:-}
       DSMATRIX_ORCHESTRATOR_DRIVER: ${DSMATRIX_ORCHESTRATOR_DRIVER:-docker}
@@ -148,8 +156,8 @@ services:
   runner-data-init:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner-data-init
     profiles: ['runner']
-    image: dsmatrix-offline/runner:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/runner:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: 'no'
     user: '0:0'
@@ -171,8 +179,8 @@ services:
   runner:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner
     profiles: ['runner']
-    image: dsmatrix-offline/runner:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/runner:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: unless-stopped
     init: true
@@ -192,6 +200,7 @@ services:
       DSMATRIX_RUNNER_LABELS: ${DSMATRIX_RUNNER_LABELS:-}
       DSMATRIX_RUNNER_CONCURRENCY: ${DSMATRIX_RUNNER_CONCURRENCY:-1}
       DSMATRIX_RUNNER_MASTER_KEY: ${DSMATRIX_RUNNER_MASTER_KEY:-}
+      DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH: ${DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH:-0}
       DSH_TELEMETRY_DISABLED: '1'
     extra_hosts:
       - 'host.docker.internal:host-gateway'
@@ -205,8 +214,8 @@ services:
   browser-pool:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-browser-pool
     profiles: ['browser']
-    image: dsmatrix-offline/browser-pool:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/browser-pool:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: unless-stopped
     read_only: true
@@ -231,8 +240,8 @@ services:
   im-gateway:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-im-gateway
     profiles: ['im']
-    image: dsmatrix-offline/im-gateway:__VERSION__-amd64
-    platform: linux/amd64
+    image: dsmatrix-offline/im-gateway:__VERSION__-__ARCH__
+    platform: linux/__ARCH__
     pull_policy: never
     restart: unless-stopped
     read_only: true
@@ -258,6 +267,8 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-server,localhost,127.0.0.1}
+    # volumes:
+    #   - ./ca.pem:/etc/dsmatrix/ca.pem:ro
     networks:
       - dsmatrix-im-net
 networks:

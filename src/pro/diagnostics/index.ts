@@ -13,8 +13,10 @@ export {
   type LinuxSandboxCheckDeps,
 } from './linux-sandbox.ts'
 export {
+  resolveDesktopManagedProbeUrls,
   runConnectivityProbes,
   type ConnectivityProbeTarget,
+  type DesktopManagedProbeUrlsInput,
   type RunConnectivityProbesOptions,
 } from './probes.ts'
 export { createRedactor, type Redactor, type RedactorOptions } from './redactor.ts'

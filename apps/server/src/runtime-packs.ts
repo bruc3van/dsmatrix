@@ -394,7 +394,12 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     }
   }
 
-  async function uploadFromStream(req: IncomingMessage, requestedFilename: string | undefined, uploadedBy: string): Promise<HostedRuntimePack> {
+  async function uploadFromStream(
+    req: IncomingMessage,
+    requestedFilename: string | undefined,
+    uploadedBy: string,
+    options?: { idleTimeoutMs?: number },
+  ): Promise<HostedRuntimePack> {
     const contentLengthHeader = req.headers['content-length']
     if (typeof contentLengthHeader === 'string') {
       const declared = Number(contentLengthHeader)
@@ -409,19 +414,46 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     const tmpPath = join(dir, '.tmp-' + randomBytes(8).toString('hex') + '.zip')
     const out = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
     const hash = createHash('sha256')
+    const idleTimeoutMs = options?.idleTimeoutMs ?? 120_000
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer)
+        idleTimer = undefined
+      }
+    }
     let sizeBytes = 0
     const meter = new Transform({
       transform(rawChunk, _encoding, callback) {
+        armIdleTimer()
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array)
         sizeBytes += chunk.length
         if (sizeBytes > config.runtimePackMaxBytes) {
+          clearIdleTimer()
           callback(new HttpError(413, 'package_too_large', 'runtime pack exceeds configured maximum size'))
           return
         }
         hash.update(chunk)
         callback(null, chunk)
       },
+      flush(callback) {
+        clearIdleTimer()
+        callback()
+      },
+      destroy(err, callback) {
+        clearIdleTimer()
+        callback(err)
+      },
     })
+    const armIdleTimer = (): void => {
+      clearIdleTimer()
+      if (idleTimeoutMs <= 0) return
+      idleTimer = setTimeout(() => {
+        meter.destroy(new HttpError(408, 'upload_timeout', 'upload stream stalled'))
+      }, idleTimeoutMs)
+      idleTimer.unref()
+    }
+    armIdleTimer()
 
     let movedToFinal = false
     try {

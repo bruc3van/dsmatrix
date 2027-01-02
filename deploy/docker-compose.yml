@@ -66,6 +66,8 @@ services:
       DSMATRIX_CLIENT_RELEASES_DIR: /data/client-releases
       DSMATRIX_KNOWLEDGE_DIR: /data/knowledge-blobs
       DSMATRIX_ARTIFACTS_DIR: /data/artifact-blobs
+      DSMATRIX_TRUST_PROXY: ${DSMATRIX_TRUST_PROXY:-off}
+      DSMATRIX_REQUEST_TIMEOUT_MS: ${DSMATRIX_REQUEST_TIMEOUT_MS:-1800000}
       DSMATRIX_RUN_RETENTION_DAYS: ${DSMATRIX_RUN_RETENTION_DAYS:-90}
       DSMATRIX_ORCHESTRATOR_URL: ${DSMATRIX_ORCHESTRATOR_URL:-}
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
@@ -337,6 +339,9 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-server,localhost,127.0.0.1}
+    # Optional internal root CA mount when DSMATRIX_TLS_CA_FILE is set:
+    # volumes:
+    #   - ./ca.pem:/etc/dsmatrix/ca.pem:ro
     networks:
       - dsmatrix-im-net
 

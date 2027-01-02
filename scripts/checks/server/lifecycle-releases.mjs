@@ -892,5 +892,170 @@ export async function runLifecycleReleasesPhase(ctx) {
   assert.equal(reportedDevice?.agent_runtime?.officeLibraries, 'partial', 'GET /admin/api/devices returns partial officeLibraries')
   assert.equal(reportedDevice?.agent_runtime?.mode, 'local-first', 'GET /admin/api/devices returns runtime mode')
 
-  console.log('✓ server-hosted client releases, JSON/mode validation, single-asset delete, HTTP protocol gating, and audit chain verified')
+  // P0-1 & P0-3: Trusted proxy canonical IP parsing (IPv4/IPv6 CIDR, RFC 5952, zone-ID rejection, link-local exclusion),
+  // intranet zero-outbound defaults, proxy-aware rate limiting, runtime-config warnings, and stalled upload 408 timeout.
+  const { parseTrustProxy, resolveClientIp } = await import('../../../apps/server/src/client-ip.ts')
+  const { loadConfig, DEFAULT_REQUEST_TIMEOUT_MS } = await import('../../../apps/server/src/config.ts')
+  const { createApp } = await import('../../../apps/server/src/app.ts')
+  const { openDb } = await import('../../../apps/server/src/db.ts')
+  const { buildRuntimeConfigSnapshot } = await import('../../../apps/server/src/runtime-config.ts')
+  const { defaultClientUpdateModeFor, tenantClientUpdatePolicy } = await import('../../../apps/server/src/store.ts')
+  const { PassThrough } = await import('node:stream')
+
+  const makeReqIp = (remoteAddress, xff, xRealIp) => ({
+    socket: { remoteAddress },
+    headers: {
+      ...(xff !== undefined ? { 'x-forwarded-for': xff } : {}),
+      ...(xRealIp !== undefined ? { 'x-real-ip': xRealIp } : {}),
+    },
+  })
+  const tpLoopback = parseTrustProxy('loopback')
+  const tpPrivate = parseTrustProxy('private')
+  const tpCidr = parseTrustProxy('10.0.0.0/8, fd00::/8, 2001:0db8:0:0:0:0:0:1')
+  assert.equal(resolveClientIp(makeReqIp('127.0.0.1', '1.2.3.4%foo'), tpLoopback), '127.0.0.1', 'IPv4 with %zone suffix must be rejected')
+  assert.equal(resolveClientIp(makeReqIp('0:0:0:0:0:0:0:1', '198.51.100.20'), tpLoopback), '198.51.100.20', 'expanded IPv6 loopback normalizes to ::1')
+  assert.equal(resolveClientIp(makeReqIp('::ffff:7f00:1', '198.51.100.21'), tpLoopback), '198.51.100.21', 'hex IPv4-mapped IPv6 loopback normalizes to 127.0.0.1')
+  assert.equal(resolveClientIp(makeReqIp('0:0:0:0:0:ffff:10.0.0.1', '198.51.100.22'), tpPrivate), '198.51.100.22', 'expanded IPv4-mapped RFC1918 peer is trusted')
+  assert.equal(
+    resolveClientIp(makeReqIp('127.0.0.1', '2001:0db8:0:0:0:0:0:1'), tpLoopback),
+    '2001:db8::1',
+    'IPv6 client IP is canonicalized per RFC 5952 so rate-limit buckets cannot be split',
+  )
+  assert.equal(resolveClientIp(makeReqIp('fd12:3456::1', '198.51.100.23'), tpCidr), '198.51.100.23', 'IPv6 CIDR fd00::/8 trusts matching peer')
+  assert.equal(resolveClientIp(makeReqIp('fe80::1%eth0', '198.51.100.24'), tpCidr), 'fe80::1', 'non-matching IPv6 peer ignores forwarded headers')
+  assert.equal(resolveClientIp(makeReqIp('169.254.169.254', '198.51.100.25'), tpPrivate), '169.254.169.254', 'link-local IPv4 is not trusted under private')
+  assert.equal(resolveClientIp(makeReqIp('fe80::1', '198.51.100.26'), tpPrivate), 'fe80::1', 'link-local IPv6 is not trusted under private')
+
+  // Verify DSMATRIX_REQUEST_TIMEOUT_MS bounds & default (30 min = 1_800_000 ms).
+  assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 1_800_000)
+  const baseEnv = {
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1:8080',
+    DSMATRIX_SERVER_SECRET: 'z'.repeat(40),
+  }
+  assert.equal(loadConfig(baseEnv).requestTimeoutMs, 1_800_000)
+  assert.equal(loadConfig({ ...baseEnv, DSMATRIX_REQUEST_TIMEOUT_MS: '0' }).requestTimeoutMs, 0)
+  assert.throws(() => loadConfig({ ...baseEnv, DSMATRIX_REQUEST_TIMEOUT_MS: '60000' }), /DSMATRIX_REQUEST_TIMEOUT_MS/)
+
+  // Verify broad DSMATRIX_TRUST_PROXY=private emits runtime-config warning.
+  const privateCfg = loadConfig({ ...baseEnv, DSMATRIX_TRUST_PROXY: 'private' })
+  const privateSnap = buildRuntimeConfigSnapshot({
+    config: privateCfg,
+    env: { ...baseEnv, DSMATRIX_TRUST_PROXY: 'private' },
+    tenant: await app.store.tenant(),
+  })
+  assert.equal(privateSnap.items.find(item => item.key === 'DSMATRIX_TRUST_PROXY')?.status, 'warn')
+  assert.ok(privateSnap.warnings.some(w => w.code === 'trust_proxy_broad_private'), 'broad private trustProxy raises warning')
+
+  // Verify intranet server defaults (client_update_mode=hosted, fallbackRegistries=[], no public npm registries)
+  // plus trusted proxy rate-limit isolation and stalled upload 408 timeout.
+  const intranetDir = join(work, 'intranet-server')
+  mkdirSync(intranetDir, { recursive: true })
+  const intranetConfig = loadConfig({
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'i'.repeat(40),
+    PORT: '0',
+    HOST: '127.0.0.1',
+    DSMATRIX_TENANT_ID: 'intranet',
+    DSMATRIX_TENANT_NAME: 'Intranet Corp',
+    DSMATRIX_OUTBOUND_POLICY: 'intranet',
+    DSMATRIX_TRUST_PROXY: 'loopback',
+    DSMATRIX_AUTH_RATE_LIMIT_PER_MIN: '2',
+    DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN: '2',
+    DSMATRIX_PASSWORD_LOGIN: '1',
+    DSMATRIX_CLIENT_RELEASES_DIR: join(intranetDir, 'client-releases'),
+    DSMATRIX_RUNTIME_PACKS_DIR: join(intranetDir, 'runtime-packs'),
+  })
+  const prevTokRateLimit = process.env['DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN']
+  process.env['DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN'] = '2'
+  let intranetApp
+  try {
+    intranetApp = await createApp({
+      config: intranetConfig,
+      db: await openDb('sqlite:' + join(intranetDir, 'intranet.sqlite')),
+    })
+  } finally {
+    if (prevTokRateLimit === undefined) delete process.env['DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN']
+    else process.env['DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN'] = prevTokRateLimit
+  }
+  const intranetBase = await intranetApp.listen()
+  try {
+    const intranetUser = await intranetApp.store.createUser({
+      email: 'intra@corp.local', name: 'Intra User', role: 'member',
+    })
+    const intranetPolicy = tenantClientUpdatePolicy(await intranetApp.store.tenant(), {
+      defaultMode: defaultClientUpdateModeFor(intranetConfig.outboundPolicy),
+    })
+    assert.equal(intranetPolicy.mode, 'hosted', 'intranet outbound policy defaults client_update_mode to hosted')
+    const intranetState = await intranetApp.composer.compose(intranetUser, undefined, { forceUpdates: true })
+    assert.equal(intranetState.updates?.feedUrl, intranetConfig.publicUrl + '/v1/client-updates/dsmatrix-latest.json', 'intranet compose emits hosted feedUrl by default')
+    assert.deepEqual(intranetState.plugins?.fallbackRegistries, [], 'intranet compose locks fallbackRegistries to [] without public npm registries')
+
+    // Proxy-aware rate limiting on API.token (limit=2/min) and API.deviceCode (limit=30/min).
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const r = await fetch(intranetBase + API.token, {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '203.0.113.10' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'invalid', client_id: 'dsmatrix' }),
+      })
+      assert.notEqual(r.status, 429, `token attempt ${attempt + 1} from .10 is not rate-limited`)
+    }
+    const rTokBlocked = await fetch(intranetBase + API.token, {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.10' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'invalid', client_id: 'dsmatrix' }),
+    })
+    assert.equal(rTokBlocked.status, 429, '3rd token request from .10 hits rate limit')
+    const rTokOther = await fetch(intranetBase + API.token, {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.11' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'invalid', client_id: 'dsmatrix' }),
+    })
+    assert.notEqual(rTokOther.status, 429, 'distinct X-Forwarded-For client .11 has its own token rate-limit bucket')
+
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const r = await fetch(intranetBase + API.deviceCode, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.50' },
+        body: JSON.stringify({ client_id: 'dsmatrix' }),
+      })
+      assert.equal(r.status, 200, `deviceCode attempt ${attempt + 1} from .50 succeeds`)
+    }
+    const rDevBlocked = await fetch(intranetBase + API.deviceCode, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.50' },
+      body: JSON.stringify({ client_id: 'dsmatrix' }),
+    })
+    assert.equal(rDevBlocked.status, 429, '31st deviceCode request from .50 hits rate limit')
+    const rDevOther = await fetch(intranetBase + API.deviceCode, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.51' },
+      body: JSON.stringify({ client_id: 'dsmatrix' }),
+    })
+    assert.equal(rDevOther.status, 200, 'distinct X-Forwarded-For client .51 has its own deviceCode bucket')
+
+    // Stalled upload streams abort with 408 upload_timeout instead of hanging indefinitely.
+    assert.equal(intranetApp.server.requestTimeout, 1_800_000, 'HTTP server applies config.requestTimeoutMs')
+    const stalledClientStream = new PassThrough()
+    stalledClientStream.headers = {}
+    await assert.rejects(
+      () => intranetApp.clientReleases.uploadAssetFromStream(stalledClientStream, {
+        version: '2.3.1', platform: 'win-x64', filename: 'stalled.exe', idleTimeoutMs: 80,
+      }, 'admin'),
+      err => err?.status === 408 && err?.code === 'upload_timeout',
+      'stalled client installer upload rejects with 408 upload_timeout',
+    )
+    stalledClientStream.destroy()
+    const stalledRuntimeStream = new PassThrough()
+    stalledRuntimeStream.headers = {}
+    await assert.rejects(
+      () => intranetApp.runtimePacks.uploadFromStream(stalledRuntimeStream, 'stalled.zip', 'admin', { idleTimeoutMs: 80 }),
+      err => err?.status === 408 && err?.code === 'upload_timeout',
+      'stalled runtime pack upload rejects with 408 upload_timeout',
+    )
+    stalledRuntimeStream.destroy()
+  } finally {
+    await intranetApp.close()
+  }
+
+  console.log('✓ server-hosted client releases, intranet defaults, trusted proxy rate limits, stalled upload 408, and audit chain verified')
 }

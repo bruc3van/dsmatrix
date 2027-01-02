@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { dump } from 'js-yaml'
 import {
   AGENT_RUNTIME_PLATFORMS,
+  isSignedDocument,
   type AgentRuntimePackageSpec,
   type AgentRuntimePlatform,
   type AgentRuntimePolicy,
@@ -118,17 +119,36 @@ export function isAgentRuntimeRestartNeeded(options: {
   return false
 }
 
+function normalizeManifestPlatform(rawPlatform: string, rawArch: unknown): { platform: string; arch: string } {
+  const explicitArch = typeof rawArch === 'string' && rawArch.trim() !== '' ? rawArch.trim() : undefined
+  if (rawPlatform === 'win-x64') return { platform: 'win32', arch: explicitArch ?? 'x64' }
+  if (rawPlatform === 'mac-arm64') return { platform: 'darwin', arch: explicitArch ?? 'arm64' }
+  if (rawPlatform === 'mac-x64') return { platform: 'darwin', arch: explicitArch ?? 'x64' }
+  if (rawPlatform === 'linux-x64') return { platform: 'linux', arch: explicitArch ?? 'x64' }
+  return { platform: rawPlatform, arch: explicitArch ?? process.arch }
+}
+
 export function readPrimaryRuntimeInfo(runtimeDir: string): PrimaryRuntimeInfo | undefined {
   const manifestPath = join(runtimeDir, 'runtime.json')
   if (!existsSync(manifestPath)) return undefined
   try {
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<PrimaryRuntimeInfo>
-    if (typeof parsed.python !== 'string' || typeof parsed.platform !== 'string') return undefined
+    const rawDoc: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    const unwrapped = isSignedDocument(rawDoc) ? rawDoc.payload : rawDoc
+    if (unwrapped === null || typeof unwrapped !== 'object' || Array.isArray(unwrapped)) return undefined
+    const parsed = unwrapped as Partial<PrimaryRuntimeInfo> & { runtimeVersion?: unknown; pythonVersion?: unknown }
+    const python = typeof parsed.python === 'string' && parsed.python.trim() !== ''
+      ? parsed.python.trim()
+      : (typeof parsed.pythonVersion === 'string' && parsed.pythonVersion.trim() !== '' ? parsed.pythonVersion.trim() : undefined)
+    if (python === undefined || typeof parsed.platform !== 'string' || parsed.platform.trim() === '') return undefined
+    const { platform, arch } = normalizeManifestPlatform(parsed.platform.trim(), parsed.arch)
+    const desktopVersion = typeof parsed.desktopVersion === 'string' && parsed.desktopVersion.trim() !== ''
+      ? parsed.desktopVersion.trim()
+      : (typeof parsed.runtimeVersion === 'string' && parsed.runtimeVersion.trim() !== '' ? parsed.runtimeVersion.trim() : '0.0.0')
     return {
-      desktopVersion: typeof parsed.desktopVersion === 'string' ? parsed.desktopVersion : '0.0.0',
-      platform: parsed.platform,
-      arch: typeof parsed.arch === 'string' ? parsed.arch : process.arch,
-      python: parsed.python,
+      desktopVersion,
+      platform,
+      arch,
+      python,
       node: typeof parsed.node === 'string' ? parsed.node : undefined,
       pnpm: typeof parsed.pnpm === 'string' ? parsed.pnpm : undefined,
       pythonPackages: parsed.pythonPackages && typeof parsed.pythonPackages === 'object' ? parsed.pythonPackages : {},

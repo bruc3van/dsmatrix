@@ -28,6 +28,7 @@ import type { ClientSettings } from './client-settings.ts'
 import {
   buildDiagnosticsZipBundle,
   collectDiagnostics,
+  resolveDesktopManagedProbeUrls,
   type ConnectivityProbeTarget,
   type DiagnosticsCopyResult,
   type DiagnosticsExportResult,
@@ -462,18 +463,23 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
         }
       }
       const managedUpdates = ent().managedUpdates()
-      probeTargets.push({
-        target: 'update-feed',
-        url: managedUpdates?.feedUrl ?? 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json',
-        method: 'HEAD',
-      })
+      const managedPlugins = ent().managedPlugins()
       const registryMode = normalizePluginRegistryMode(settings.pluginRegistryMode)
-      const registryProbeUrl = registryMode === 'official'
-        ? 'https://registry.npmjs.org'
-        : registryMode === 'custom' && settings.pluginRegistryUrl !== undefined
-          ? settings.pluginRegistryUrl
-          : 'https://registry.npmmirror.com'
-      probeTargets.push({ target: 'plugin-registry', url: registryProbeUrl, method: 'HEAD' })
+      const managedProbeUrls = resolveDesktopManagedProbeUrls({
+        enterpriseActive: entActive,
+        enterpriseMode: entStatusObj.mode,
+        managedUpdateFeedUrl: managedUpdates?.feedUrl,
+        managedPluginRegistry: managedPlugins?.registry,
+        managedPluginFallbackRegistries: managedPlugins?.fallbackRegistries,
+        personalRegistryMode: registryMode,
+        personalRegistryUrl: settings.pluginRegistryUrl,
+      })
+      if (managedProbeUrls.updateFeedUrl !== undefined) {
+        probeTargets.push({ target: 'update-feed', url: managedProbeUrls.updateFeedUrl, method: 'HEAD' })
+      }
+      if (managedProbeUrls.pluginRegistryUrl !== undefined) {
+        probeTargets.push({ target: 'plugin-registry', url: managedProbeUrls.pluginRegistryUrl, method: 'HEAD' })
+      }
 
       const activeCa = ent().activeEnterpriseCa()
       let crashLogsDir: string | undefined

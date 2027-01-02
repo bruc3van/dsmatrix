@@ -769,7 +769,173 @@ try {
     assert.equal(finalEntry.filePresent, true, 'if DB row survived remove+upload race, disk .zip file must remain present')
     await rtStore.remove(up1.sha256, true)
   }
-  console.log('✓ M11-1, M11-2 & M11-9: runtime pack sha256 lock, SVG icon sanitization, and mcpForProxy versioned cache guard verified')
+
+  // P0-4: Official runtime packager (unsigned + Ed25519 signed + in-root dir symlink),
+  // runtime pack HTTP Range/304/416/HEAD/concurrency throttling, and readPrimaryRuntimeInfo compatibility.
+  const { generateKeyPairSync, randomBytes } = await import('node:crypto')
+  const { mkdirSync, readFileSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const { packageAgentRuntime } = await import('./package-agent-runtime.mjs')
+  const { readPrimaryRuntimeInfo } = await import('../src/pro/agent-runtime/index.ts')
+
+  const rtInputDir = join(work, 'primary-runtime-src')
+  mkdirSync(join(rtInputDir, 'dependencies', 'python', 'bin'), { recursive: true })
+  // Write 2 MiB of incompressible random bytes so throttled download stays active long enough to deterministically trigger 503.
+  writeFileSync(join(rtInputDir, 'dependencies', 'python', 'bin', 'python3'), randomBytes(2 * 1024 * 1024))
+  writeFileSync(join(rtInputDir, 'dependencies', 'python', 'marker.txt'), 'dsmatrix-runtime-fixture\n')
+  writeFileSync(join(rtInputDir, 'runtime.json'), JSON.stringify({ version: 'legacy-ignored', pythonVersion: '3.12.14' }))
+  try {
+    symlinkSync('python', join(rtInputDir, 'dependencies', 'py-alias'), 'dir')
+  } catch (err) {
+    if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err
+  }
+
+  const unsignedZipPath = join(work, 'agent-runtime-linux-x64.zip')
+  const unsignedPack = await packageAgentRuntime({
+    runtimeDir: rtInputDir,
+    platform: 'linux-x64',
+    runtimeVersion: '2.3.0-r1',
+    pythonVersion: '3.12.14',
+    out: unsignedZipPath,
+  })
+  assert.equal(unsignedPack.signed, false)
+  assert.equal(unsignedPack.platform, 'linux-x64')
+  assert.match(unsignedPack.sha256, /^[0-9a-f]{64}$/)
+  assert.ok(unsignedPack.sizeBytes > 2 * 1024 * 1024, 'packaged zip includes incompressible 2 MiB python binary')
+
+  // Verify signed packaging + self-verification with an ephemeral Ed25519 key pair.
+  const { createPublicKey } = await import('node:crypto')
+  const { publicKeyRecord, signDocument } = await import('@dsmatrix/protocol')
+  const { privateKey } = generateKeyPairSync('ed25519')
+  const derivedRecord = publicKeyRecord(createPublicKey(privateKey))
+  const keyFile = join(work, 'runtime-signing.pem')
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' })
+  writeFileSync(keyFile, privateKeyPem)
+  const signedZipPath = join(work, 'agent-runtime-mac-arm64-signed.zip')
+  await assert.rejects(
+    () => packageAgentRuntime({
+      runtimeDir: rtInputDir,
+      platform: 'mac-arm64',
+      runtimeVersion: '2.3.0-r2',
+      pythonVersion: '3.12.14',
+      out: signedZipPath,
+      signingKeyFile: keyFile,
+      keyId: 'corp-2027-01',
+    }),
+    /Invalid --key-id/,
+    'mismatched --key-id must be rejected before generating an unverifiable signed runtime pack',
+  )
+  const signedPack = await packageAgentRuntime({
+    runtimeDir: rtInputDir,
+    platform: 'mac-arm64',
+    runtimeVersion: '2.3.0-r2',
+    pythonVersion: '3.12.14',
+    out: signedZipPath,
+    signingKeyFile: keyFile,
+    keyId: derivedRecord.keyId,
+  })
+  assert.equal(signedPack.signed, true)
+  assert.equal(signedPack.platform, 'mac-arm64')
+
+  // Verify readRuntimeManifestFromZip and readPrimaryRuntimeInfo on both unsigned and signed manifests.
+  const { readRuntimeManifestFromZip } = await import('../apps/server/src/runtime-packs.ts')
+  const unsignedChecked = await readRuntimeManifestFromZip(unsignedZipPath)
+  assert.equal(unsignedChecked.signed, false)
+  assert.equal(unsignedChecked.runtimeVersion, '2.3.0-r1')
+  const signedChecked = await readRuntimeManifestFromZip(signedZipPath, [derivedRecord])
+  assert.equal(signedChecked.signed, true)
+  assert.equal(signedChecked.runtimeVersion, '2.3.0-r2')
+
+  const unsignedManifestDir = join(work, 'extracted-unsigned')
+  mkdirSync(unsignedManifestDir, { recursive: true })
+  writeFileSync(join(unsignedManifestDir, 'runtime.json'), JSON.stringify({
+    schema: 'dsmatrix/agent-runtime-manifest',
+    version: 1,
+    platform: 'linux-x64',
+    runtimeVersion: '2.3.0-r1',
+    pythonVersion: '3.12.14',
+    entries: [],
+  }))
+  const unsignedInfo = readPrimaryRuntimeInfo(unsignedManifestDir)
+  assert.equal(unsignedInfo?.desktopVersion, '2.3.0-r1')
+  assert.equal(unsignedInfo?.python, '3.12.14')
+  assert.equal(unsignedInfo?.platform, 'linux')
+  assert.equal(unsignedInfo?.arch, 'x64')
+
+  const signedManifestDir = join(work, 'extracted-signed')
+  mkdirSync(signedManifestDir, { recursive: true })
+  const signedDocOnDisk = signDocument({
+    schema: 'dsmatrix/agent-runtime-manifest',
+    version: 1,
+    platform: 'mac-arm64',
+    runtimeVersion: '2.3.0-r2',
+    pythonVersion: '3.12.14',
+    entries: [],
+  }, privateKeyPem)
+  writeFileSync(join(signedManifestDir, 'runtime.json'), JSON.stringify(signedDocOnDisk))
+  const signedInfo = readPrimaryRuntimeInfo(signedManifestDir)
+  assert.equal(signedInfo?.desktopVersion, '2.3.0-r2')
+  assert.equal(signedInfo?.python, '3.12.14')
+  assert.equal(signedInfo?.platform, 'darwin')
+  assert.equal(signedInfo?.arch, 'arm64')
+
+  // Upload unsignedPack to live server and verify Range / 304 / 416 / HEAD / concurrency throttling.
+  const zipBuf = readFileSync(unsignedZipPath)
+  const uploadRtRes = await fetch(base + '/admin/api/runtime-packs?filename=agent-runtime-linux-x64.zip', {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/octet-stream' },
+    body: zipBuf,
+  })
+  assert.equal(uploadRtRes.status, 200, 'uploading packaged runtime zip succeeds')
+  const uploadedRt = await uploadRtRes.json()
+  assert.equal(uploadedRt.sha256, unsignedPack.sha256)
+  const rtDownloadUrl = base + '/v1/runtime-packs/' + uploadedRt.sha256 + '/agent-runtime-linux-x64.zip'
+
+  const rtHead = await fetch(rtDownloadUrl, { method: 'HEAD' })
+  assert.equal(rtHead.status, 200)
+  assert.equal(rtHead.headers.get('accept-ranges'), 'bytes')
+  assert.equal(rtHead.headers.get('content-length'), String(zipBuf.length))
+  const rtEtag = rtHead.headers.get('etag')
+  assert.ok(rtEtag)
+  assert.equal((await fetch(rtDownloadUrl, { headers: { 'if-none-match': rtEtag } })).status, 304)
+
+  const rtRange = await fetch(rtDownloadUrl, { headers: { range: 'bytes=0-1023' } })
+  assert.equal(rtRange.status, 206)
+  assert.equal(rtRange.headers.get('content-range'), `bytes 0-1023/${zipBuf.length}`)
+  assert.equal(Buffer.from(await rtRange.arrayBuffer()).equals(zipBuf.subarray(0, 1024)), true)
+
+  const rtBadRange = await fetch(rtDownloadUrl, { headers: { range: `bytes=${zipBuf.length + 10}-${zipBuf.length + 20}` } })
+  assert.equal(rtBadRange.status, 416)
+  assert.equal(rtBadRange.headers.get('cache-control'), 'no-store')
+
+  // Deterministic concurrency limit test: hold 1st throttled stream open without draining, assert 2nd immediately gets 503.
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', {
+    maxConcurrent: 1, rateLimitMbPerSec: 1, totalRateLimitMbPerSec: 0,
+  })).status, 200)
+  const rtAbort = new AbortController()
+  const firstDl = await fetch(rtDownloadUrl, { signal: rtAbort.signal })
+  assert.equal(firstDl.status, 200)
+  const firstReader = firstDl.body.getReader()
+  await firstReader.read()
+  const secondDl = await fetch(rtDownloadUrl)
+  assert.equal(secondDl.status, 503, 'concurrent runtime pack download exceeding maxConcurrent must deterministically return 503')
+  assert.equal(secondDl.headers.get('retry-after'), '15')
+  assert.equal((await secondDl.json()).error, 'download_concurrency_limit')
+  rtAbort.abort()
+  await firstReader.cancel().catch(() => {})
+  let thirdStatus = 503
+  for (let i = 0; i < 20; i += 1) {
+    const probe = await fetch(rtDownloadUrl, { headers: { range: 'bytes=0-15' } })
+    thirdStatus = probe.status
+    await probe.arrayBuffer()
+    if (thirdStatus === 206) break
+    await new Promise(r => setTimeout(r, 50))
+  }
+  assert.equal(thirdStatus, 206, 'slot releases promptly after first runtime download aborts')
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', {
+    maxConcurrent: 32, rateLimitMbPerSec: 0, totalRateLimitMbPerSec: 0,
+  })).status, 200)
+
+  console.log('✓ M11-1, M11-2, M11-9 & P0-4: runtime packager (unsigned/signed), Range/304/416/503 streaming, and readPrimaryRuntimeInfo verified')
 } finally {
   await app.close()
   indexServer.close()

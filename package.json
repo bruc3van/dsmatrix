@@ -29,6 +29,7 @@
     "build": "node scripts/build-pro.mjs",
     "package:desktop": "node scripts/package-desktop.mjs",
     "package:desktop:dir": "node scripts/package-desktop.mjs --dir",
+    "package:agent-runtime": "node scripts/package-agent-runtime.mjs",
     "smoke:upstream-desktop": "node scripts/smoke-upstream-desktop.mjs",
     "smoke:server-docker": "node scripts/smoke-server-docker.mjs",
     "smoke:execution-docker": "node scripts/smoke-execution-docker.mjs",

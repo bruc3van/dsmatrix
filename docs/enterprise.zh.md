@@ -278,21 +278,72 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 
 下载并发与限速配置（同时作用于下载门户与应用内自动更新）：
 - 控制台实时热调整：在「终端与工作区 → 版本与升级 → 客户端升级策略与下载流控」中修改最大并发下载数、单连接限速（MB/s）与总带宽上限（MB/s），无需重启服务；设为 `0` 表示不限制，留空跟随环境变量默认值。
-- 环境变量默认值：`DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT`（默认 `32`）、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS`（默认 `0`）、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS`（默认 `0`）。
-- 反向代理缓存分流（中大规模内网推荐）：安装包下载响应已带 `Cache-Control: public, max-age=31536000, immutable` 与 `ETag`，前置 Nginx 可开启磁盘缓存与内核态限速，避免大文件流量穿透服务端进程：
+- 环境变量默认值：`DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT`（默认 `32`）、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS`（默认 `0`）、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS`（默认 `0`）。同时作用于安装包下载（`/v1/client-updates/files/`）与托管运行时包下载（`/v1/runtime-packs/`），均支持 HTTP `Range` 断点续传与 `ETag` 304 协商。
+- 反向代理配置与缓存分流（内网生产推荐）：
+  - 若经由 Nginx / Ingress / SLB 转发至管理服务端，须在服务端配置 `DSMATRIX_TRUST_PROXY` 为前置代理的精确地址或网段（如 `DSMATRIX_TRUST_PROXY=loopback,172.16.0.0/12`），避免多员工共享同一代理 IP 触发登录限流，同时防止内网任意客户端伪造 `X-Forwarded-For`（不建议在非隔离网络中使用宽泛 `private`）。
+  - 管理控制台上传客户端安装包（最高 2 GiB）、运行时包（最高 1 GiB）、插件 `.tgz` 或知识库大文件时，反向代理须关闭请求缓冲并同步放宽上传体积与超时（与服务端默认 `DSMATRIX_REQUEST_TIMEOUT_MS=1800000` 对齐）。
+  - 安装包与运行时包下载响应均带 `Cache-Control: public, max-age=31536000, immutable` 与 `ETag`，前置 Nginx 可开启磁盘分片缓存与内核态限速，避免大文件流量穿透服务端进程。
+  - 注意 Nginx 的 `proxy_set_header` 规则：只要某 `location` 内定义了任意一条 `proxy_set_header`，该块将不再继承外层 `server` 的 `proxy_set_header`，因此下方每个含 `proxy_set_header` 的 `location` 均显式重复转发头。边缘单层反代应使用 `$remote_addr` 覆写 `X-Forwarded-For` 以剥离客户端伪造值（多级反代且已信任上游反代时再改为 `$proxy_add_x_forwarded_for`）：
 
 ```nginx
 proxy_cache_path /var/cache/nginx/dsmatrix_installers levels=1:2 keys_zone=dsmatrix_dl:10m max_size=10g inactive=30d use_temp_path=off;
 
-location /v1/client-updates/files/ {
-  proxy_pass http://127.0.0.1:8080;
-  proxy_http_version 1.1;
-  slice 1m;
-  proxy_cache dsmatrix_dl;
-  proxy_cache_key "$uri$is_args$args$slice_range";
-  proxy_set_header Range $slice_range;
-  proxy_cache_valid 200 206 30d;
-  limit_rate 10m;
+server {
+  listen 443 ssl http2;
+  server_name dsmatrix.corp.local;
+
+  # 默认代理转发（普通 API 与控制台）
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+
+  # 大文件上传：安装包、运行时包、托管插件包与知识库分片上传
+  location ~ ^/(admin/api/(client-updates/|runtime-packs($|/)|market/packages($|/)|kb/)|v1/knowledge/) {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 2048m;
+    proxy_request_buffering off;
+    proxy_read_timeout 1800s;
+    proxy_send_timeout 1800s;
+  }
+
+  # 安装包与运行时包分片缓存与限速（客户端下载门户、自动更新、自定义运行时包）
+  location ~ ^/v1/(client-updates/files|runtime-packs)/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    slice 1m;
+    proxy_cache dsmatrix_dl;
+    proxy_cache_key "$uri$is_args$args$slice_range";
+    proxy_set_header Range $slice_range;
+    proxy_cache_valid 200 206 30d;
+    limit_rate 10m;
+  }
+
+  # 云端工作区与 noVNC WebSocket 代理
+  location /app/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 3600s;
+  }
 }
 ```
 

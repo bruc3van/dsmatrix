@@ -526,9 +526,10 @@ jobs:
       - validate
       - merge-images
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       contents: write
+      packages: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -537,7 +538,7 @@ jobs:
       IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
 
     steps:
-      - name: 检出控制台更新日志与脚本 / Checkout console changelog and scripts
+      - name: 检出控制台更新日志与离线打包脚本 / Checkout console changelog and offline scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -545,7 +546,23 @@ jobs:
           submodules: false
           sparse-checkout: |
             apps/console/CHANGELOG.md
+            deploy/offline
+            docs/environment-variables.zh.md
+            docs/images/dsmatrix-deployment.png
+            scripts/package-offline-server.sh
             scripts/write-console-release-notes.mjs
+
+      - name: 打包双架构离线部署归档 / Build multi-arch offline bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir -p offline-assets
+          for arch in amd64 arm64; do
+            bash scripts/package-offline-server.sh --arch "$arch" "$RELEASE_VERSION" offline-assets
+          done
+          (cd offline-assets && sha256sum DSMatrix-Server-*.tar.gz > SHA256SUMS.txt)
+          cat offline-assets/SHA256SUMS.txt
 
       - name: 生成并发布 Console Release / Generate notes and publish Release
         shell: bash
@@ -573,6 +590,10 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${CREATE_FLAGS[@]}"
           fi
+          gh release upload "$RELEASE_TAG" \
+            offline-assets/DSMatrix-Server-*.tar.gz \
+            offline-assets/SHA256SUMS.txt \
+            --clobber
 
   mirror-downloads:
     needs: [validate, publish]

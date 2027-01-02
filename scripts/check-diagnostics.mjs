@@ -13,6 +13,7 @@ import {
   collectDiagnostics,
   createDeflatedZip,
   readLinuxSandboxFallbackStatus,
+  resolveDesktopManagedProbeUrls,
   runConnectivityProbes,
   createRedactor,
   scanKnowledgeDirBytes,
@@ -638,6 +639,54 @@ async function main() {
     assert.equal(observedProbeCalls.length, 1, 'non-http(s) fallbackUrl must not be fetched')
     assert.equal(observedProbeCalls[0]?.credentials, 'omit', 'probes must set credentials: omit')
     assert.equal(fallbackProbeResults[0]?.httpStatus, 404)
+
+    // P0-1: resolveDesktopManagedProbeUrls skips public defaults in enterprise intranet/file modes
+    const entServerIntranetUrls = resolveDesktopManagedProbeUrls({
+      enterpriseActive: true,
+      enterpriseMode: 'server',
+      managedUpdateFeedUrl: 'https://dsm.corp.local/v1/client-updates/dsmatrix-latest.json',
+      managedPluginRegistry: undefined,
+      managedPluginFallbackRegistries: [],
+      personalRegistryMode: 'official',
+      personalRegistryUrl: 'https://registry.npmjs.org/',
+    })
+    assert.equal(entServerIntranetUrls.updateFeedUrl, 'https://dsm.corp.local/v1/client-updates/dsmatrix-latest.json')
+    assert.equal(entServerIntranetUrls.pluginRegistryUrl, undefined, 'enterprise server mode with locked empty fallbackRegistries must not probe public npmjs')
+
+    const entFileAirgappedUrls = resolveDesktopManagedProbeUrls({
+      enterpriseActive: true,
+      enterpriseMode: 'file',
+      managedUpdateFeedUrl: undefined,
+      managedPluginRegistry: undefined,
+      managedPluginFallbackRegistries: [],
+      personalRegistryMode: 'official',
+      personalRegistryUrl: 'https://registry.npmjs.org/',
+    })
+    assert.equal(entFileAirgappedUrls.updateFeedUrl, undefined, 'enterprise file mode without feedUrl must not probe public downloads.dsmatrix.app')
+    assert.equal(entFileAirgappedUrls.pluginRegistryUrl, undefined, 'enterprise file mode with empty fallbackRegistries must not probe public npmjs')
+
+    const entFileManagedUrls = resolveDesktopManagedProbeUrls({
+      enterpriseActive: true,
+      enterpriseMode: 'file',
+      managedUpdateFeedUrl: 'https://updates.corp.local/dsmatrix-latest.json',
+      managedPluginRegistry: 'https://npm.corp.local/',
+      managedPluginFallbackRegistries: [],
+      personalRegistryMode: 'official',
+    })
+    assert.equal(entFileManagedUrls.updateFeedUrl, 'https://updates.corp.local/dsmatrix-latest.json')
+    assert.equal(entFileManagedUrls.pluginRegistryUrl, 'https://npm.corp.local/')
+
+    const personalUrls = resolveDesktopManagedProbeUrls({
+      enterpriseActive: false,
+      enterpriseMode: undefined,
+      managedUpdateFeedUrl: undefined,
+      managedPluginRegistry: undefined,
+      managedPluginFallbackRegistries: undefined,
+      personalRegistryMode: 'custom',
+      personalRegistryUrl: 'https://registry.npmmirror.com/',
+    })
+    assert.equal(personalUrls.updateFeedUrl, 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json', 'personal mode keeps default update feed probe')
+    assert.equal(personalUrls.pluginRegistryUrl, 'https://registry.npmmirror.com/')
 
     // BUG-6: concurrent flushSync() interleaved with writeBatchAsync() preserves all lines and rotation consistency
     const raceLogPath = join(tempRoot, 'race.jsonl')

@@ -6,7 +6,7 @@ import type { DirectoryConfig, OidcConfig } from '../config.ts'
 import { HttpError, readJson, readJsonObject, type Router, sendJson } from '../http.ts'
 import { createIdentitySources } from '../identity/index.ts'
 import { IdentityError } from '../identity/types.ts'
-import { passwordLoginModeOf, tenantClientDownloadPortal, tenantClientUpdatePolicy } from '../store.ts'
+import { defaultClientUpdateModeFor, passwordLoginModeOf, tenantClientDownloadPortal, tenantClientUpdatePolicy } from '../store.ts'
 import { type Enrollment, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint } from '@dsmatrix/protocol'
 
 export function registerAdminIdentityRoutes(router: Router, app: AppContext): void {
@@ -344,7 +344,7 @@ export function registerAdminIdentityRoutes(router: Router, app: AppContext): vo
     const serverUrl = new URL(config.publicUrl)
     const server = serverUrl.origin
     const portal = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
-    const updatePolicy = tenantClientUpdatePolicy(tenant)
+    const updatePolicy = tenantClientUpdatePolicy(tenant, { defaultMode: defaultClientUpdateModeFor(config.outboundPolicy) })
     sendJson(ctx.res, 200, {
       server,
       fingerprint,
