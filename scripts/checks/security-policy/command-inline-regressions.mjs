@@ -294,6 +294,27 @@ export function runCommandInlineBlindReviewRegressions({ ws, home, clientHome })
     )
   }
 
+  // Attached inline script flags and cp/mv -t target-directory write protection
+  for (const inlineBypass of [
+    `node -e"require('fs').rmSync('/', { recursive: true })"`,
+    `node -p"require('child_process').execSync('rm -rf /')"`,
+    `node -pe"require('fs').readFileSync('~/.ssh/id_rsa','utf8')"`,
+    `node --experimental-loader ./x.mjs -e "require('fs').rmSync('/', { recursive: true })"`,
+    'bash -c -O extglob "rm -rf /"',
+    'su -c"rm -rf /"',
+    'cmd /c"rmdir /s /q C:\\\\"',
+    'pwsh -com "rm -rf /"',
+    `cp -t "${join(clientHome, 'security-audit')}" ./evil.jsonl`,
+    `cp --target-directory="${join(clientHome, 'security-audit')}" ./evil.jsonl`,
+    `mv -t "${join(clientHome, 'security-audit')}" ./evil.jsonl`,
+  ]) {
+    assert.notEqual(
+      evaluateCommand(inlineBypass, strictCmd, rules, fCtx).effect,
+      'allow',
+      `attached inline flag or -t write bypass must not allow: ${inlineBypass}`,
+    )
+  }
+
   // Managed state sidecar lock/temp tamper resistance
   for (const sidecar of [
     join(clientHome, 'security-trusted-allowances.json.lock'),

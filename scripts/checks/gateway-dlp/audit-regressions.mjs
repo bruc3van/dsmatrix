@@ -375,5 +375,100 @@ export async function runGatewayDlpAuditRegressions({
     rmSync(tlsDir, { recursive: true, force: true })
   }
 
+  // Review hardening regressions:
+  // (a) Single NUL byte inside UTF-8 text disguised as image/png data URI must not bypass DLP
+  assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+    gatewayDlp: { enabled: true, action: 'block', observeResponses: true, ruleOverrides: {} },
+    overrides: [],
+  }, secCookie)).status, 200)
+  const nulSpoofB64 = Buffer.from(`\x00secret=${SPLIT_AWS}`, 'utf8').toString('base64')
+  const nulSpoofRes = await fetch(base + '/llm/v1/chat/completions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-chat',
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${nulSpoofB64}` } }] }],
+    }),
+  })
+  assert.equal(nulSpoofRes.status, 400, 'NUL-prefixed plaintext disguised as image/png data URI must be blocked by DLP')
+
+  // (b) Non-JSON-RPC JSON response from MCP upstream must still be scanned and blocked
+  setNextMcpResponder((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ leak: SPLIT_AWS }))
+  })
+  const nonEnvelopeMcpRes = await fetch(base + '/mcp/corp-mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 751, method: 'tools/call', params: { name: 'non_envelope', arguments: {} } }),
+  })
+  assert.equal(nonEnvelopeMcpRes.status, 200)
+  const nonEnvelopeMcpBody = await nonEnvelopeMcpRes.text()
+  assert.ok(nonEnvelopeMcpBody.includes('dlp_blocked'), 'non-JSON-RPC JSON object containing secret must return refusal payload')
+  assert.equal(nonEnvelopeMcpBody.includes(SPLIT_AWS), false, 'non-JSON-RPC JSON secret must not leak to client')
+
+  // (c) Cross-targetType MCP SSE split (notifications/message params.data -> final result.content)
+  setNextMcpResponder((_req, res, parsed) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: SPLIT_AWS.slice(0, 8) } })}\n\n`)
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: { content: [{ type: 'text', text: SPLIT_AWS.slice(8) }] } })}\n\n`)
+    res.end()
+  })
+  const crossFieldSseRes = await fetch(base + '/mcp/corp-mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 752, method: 'tools/call', params: { name: 'cross_field_sse', arguments: {} } }),
+  })
+  const crossFieldSseBody = await crossFieldSseRes.text()
+  assert.ok(
+    crossFieldSseBody.includes('"isError":true') || crossFieldSseBody.includes('dlp_blocked'),
+    'secret split across params.data and result.content must trigger refusal payload',
+  )
+  assert.equal(crossFieldSseBody.includes(SPLIT_AWS.slice(8)), false, 'second half of cross-field split secret must not leak')
+
+  // (d) MCP SSE error_fail_closed (depth-truncated frame 1) must stop subsequent frame in the same TCP chunk
+  let deepObj = { leaf: 'nested' }
+  for (let d = 0; d < 70; d += 1) deepObj = { wrap: deepObj }
+  setNextMcpResponder((_req, res, parsed) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const frame1 = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: deepObj })}\n\n`
+    const frame2 = `data: ${JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: { content: [{ type: 'text', text: 'SHOULD_NOT_REACH_CLIENT_AFTER_FAIL_CLOSED' }] } })}\n\n`
+    res.end(frame1 + frame2)
+  })
+  const failClosedSseRes = await fetch(base + '/mcp/corp-mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 753, method: 'tools/call', params: { name: 'fail_closed_stop', arguments: {} } }),
+  })
+  const failClosedSseBody = await failClosedSseRes.text()
+  assert.ok(failClosedSseBody.includes('dlp_scan_truncated'), 'depth-truncated MCP SSE frame must emit fail-closed error frame')
+  assert.equal(
+    failClosedSseBody.includes('SHOULD_NOT_REACH_CLIENT_AFTER_FAIL_CLOSED'),
+    false,
+    'subsequent SSE frame in same TCP chunk must not be forwarded after error_fail_closed',
+  )
+
+  // (e) Audit (non-enforcing) mode preserves Content-Encoding: zstd header when passing through un-decompressed bytes
+  assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+    gatewayDlp: { enabled: true, action: 'audit', observeResponses: true, ruleOverrides: {} },
+    overrides: [],
+  }, secCookie)).status, 200)
+  setNextMcpResponder((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'x-custom-lz4' })
+    res.end(Buffer.from([0x04, 0x22, 0x4d, 0x18, 0x00, 0x58, 0x00, 0x00, 0x00]))
+  })
+  const auditZstdRes = await fetch(base + '/mcp/corp-mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 754, method: 'tools/call', params: { name: 'audit_zstd', arguments: {} } }),
+  })
+  assert.equal(auditZstdRes.status, 200)
+  assert.equal(auditZstdRes.headers.get('content-encoding'), 'x-custom-lz4', 'audit passthrough must preserve unsupported content-encoding header')
+  await auditZstdRes.arrayBuffer()
+  assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+    gatewayDlp: { enabled: true, action: 'block', observeResponses: true, ruleOverrides: {} },
+    overrides: [],
+  }, secCookie)).status, 200)
+
   return [SPLIT_AWS, SPLIT_GH, SPLIT_SK, SPLIT_FN, SPLIT_BEARER, FRAME2_AWS]
 }

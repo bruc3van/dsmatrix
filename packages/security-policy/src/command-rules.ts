@@ -877,6 +877,26 @@ function actionsForCommandArg(cmd: string, args: readonly ShellToken[], argIndex
     return inPlace ? ['read', 'write'] : ['read']
   }
   if (cmd === 'cp' || cmd === 'mv') {
+    let targetDirArgIdx = -1
+    let hasExplicitTargetDir = false
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? ''
+      if (val === '--') break
+      if (val === '-t' || val === '--target-directory') {
+        hasExplicitTargetDir = true
+        if (i + 1 < args.length) targetDirArgIdx = i + 1
+        i += 1
+        continue
+      }
+      if (val.startsWith('--target-directory=') || (val.length > 2 && /^-[a-zA-Z]*t/u.test(val))) {
+        hasExplicitTargetDir = true
+        if (i === argIndex) return ['write']
+      }
+    }
+    if (hasExplicitTargetDir) {
+      if (argIndex === targetDirArgIdx) return ['write']
+      return cmd === 'mv' ? ['read', 'delete'] : ['read']
+    }
     let lastPositionalIdx = -1
     for (let i = 0; i < args.length; i += 1) {
       const val = args[i]?.value ?? ''
@@ -1244,6 +1264,16 @@ function evaluateSingleLevel(
       ...args.flatMap((tok, idx) => {
         if (isNonExecutingLiteralSlot(cmd, args, idx)) return []
         const actions = actionsForCommandArg(cmd, args, idx, tok.value)
+        if ((cmd === 'cp' || cmd === 'mv') && tok.value.startsWith('--target-directory=')) {
+          const dirVal = tok.value.slice('--target-directory='.length)
+          return dirVal !== '' ? [{ candidate: dirVal, actions: ['write'] as FileAction[] }] : []
+        }
+        if ((cmd === 'cp' || cmd === 'mv') && tok.value.length > 2 && !tok.value.startsWith('--')) {
+          const attachedT = /^-[a-zA-Z]*t(.+)$/u.exec(tok.value)
+          if (attachedT !== null && attachedT[1] !== undefined) {
+            return [{ candidate: attachedT[1], actions: ['write'] as FileAction[] }]
+          }
+        }
         return extractPathCandidatesFromToken(tok.value).map(candidate => ({ candidate, actions }))
       }),
       ...seg.redirectionTargets.map(candidate => ({ candidate, actions: ['write'] as FileAction[] })),

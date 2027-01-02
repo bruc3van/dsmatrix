@@ -242,7 +242,7 @@ export function applySecurityGuard(
 
     // 2. Monotonic guard backstop covering run_code, own-layer tools, and dynamic mcp__* tools.
     if (compiledDeny.exact.size > 0 || compiledDeny.prefixes.length > 0 || compiledDeny.denyAllMcp) {
-      tools.guard((execution) => {
+      const disposeDenyGuard = tools.guard((execution) => {
         if (!isToolDeniedByCompiled(compiledDeny, execution.name)) return undefined
         const eventId = newSecurityEventId()
         const notice = formatBlockNotice({
@@ -266,6 +266,9 @@ export function applySecurityGuard(
         })
         return notice.combined
       })
+      if (typeof disposeDenyGuard === 'function') {
+        scope.effect?.(() => () => { disposeDenyGuard() })
+      }
     }
 
     // 3. tools/pre-execute waterfall: files, shell commands, web_fetch network, and arguments DLP.
@@ -571,9 +574,14 @@ export function applySecurityGuard(
           })
           if (ctrlMapped !== undefined) return ctrlMapped
         }
+        const persistDecision = (mapped: ReturnType<typeof resolveEffect>, nextState: TerminalSessionState): ReturnType<typeof resolveEffect> => {
+          if (mapped !== undefined && mapped.kind !== 'block') trackTerminalSession(termId, nextState)
+          return mapped
+        }
         if (!submit && !inputText.includes('\n') && !inputText.includes('\r')) {
           // Buffer partial unsubmitted fragments so split dangerous commands or credential paths are evaluated before submit.
           const nextPending = combinedText.length > 8192 ? combinedText.slice(-8192) : combinedText
+          const nextFragmentState: TerminalSessionState = { ...state, pendingLine: nextPending }
           if (nextPending.trim() !== '') {
             const partialRes = evaluateCommand(nextPending, policy.commands, activeFileRules, {
               workspaceDir,
@@ -582,7 +590,7 @@ export function applySecurityGuard(
               clientHome,
               ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
             })
-            const partialMapped = resolveEffect({
+            const partialMapped = persistDecision(resolveEffect({
               effect: partialRes.effect,
               ruleId: partialRes.ruleId,
               ruleNameZh: partialRes.ruleNameZh,
@@ -592,11 +600,11 @@ export function applySecurityGuard(
               adviceEn: 'Use a safer command or obtain explicit user confirmation before executing.',
               onNonInteractive: partialRes.onNonInteractive,
               targetType: partialRes.category ?? 'terminal.command',
-            })
+            }), nextFragmentState)
             if (partialMapped !== undefined) return partialMapped
           }
           if (policy.commands?.enabled !== false) {
-            const splitMapped = resolveEffect({
+            const splitMapped = persistDecision(resolveEffect({
               effect: 'prompt',
               ruleId: 'command.terminal-fragment',
               ruleNameZh: '持久化终端分片未提交输入',
@@ -606,10 +614,10 @@ export function applySecurityGuard(
               adviceEn: 'Fragmented unsubmitted terminal input cannot be independently audited; submit a complete line or use bash.',
               onNonInteractive: 'deny',
               targetType: 'terminal.fragment',
-            })
+            }), nextFragmentState)
             if (splitMapped !== undefined) return splitMapped
           }
-          trackTerminalSession(termId, { ...state, pendingLine: nextPending })
+          trackTerminalSession(termId, nextFragmentState)
         } else {
           const textToCheck = combinedText
           const segments = tokenizeShellSegments(textToCheck)
@@ -621,8 +629,9 @@ export function applySecurityGuard(
               tokenizeShellSegments(sub).some((inner) => checkCmd(extractLeadingCommand(inner.tokens).cmd)),
             )
           })
+          const nextSubmitState: TerminalSessionState = { cwd: state.cwd, pendingLine: '', dirUnknown: state.dirUnknown || hasDirChange }
           if (state.dirUnknown && policy.commands?.enabled !== false && (policy.files?.boundary !== undefined || activeFileRules.length > 0)) {
-            const driftMapped = resolveEffect({
+            const driftMapped = persistDecision(resolveEffect({
               effect: 'prompt',
               ruleId: 'command.terminal-dir-drift',
               ruleNameZh: '持久化终端目录变更后的命令执行',
@@ -632,7 +641,7 @@ export function applySecurityGuard(
               adviceEn: 'The persistent terminal changed working directory; confirm this command respects file boundaries.',
               onNonInteractive: 'deny',
               targetType: 'terminal.cwd_drift',
-            })
+            }), nextSubmitState)
             if (driftMapped !== undefined) return driftMapped
           }
           if (textToCheck.trim() !== '') {
@@ -643,7 +652,7 @@ export function applySecurityGuard(
               clientHome,
               ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
             })
-            const mapped = resolveEffect({
+            const mapped = persistDecision(resolveEffect({
               effect: cmdRes.effect,
               ruleId: cmdRes.ruleId,
               ruleNameZh: cmdRes.ruleNameZh,
@@ -653,14 +662,10 @@ export function applySecurityGuard(
               adviceEn: 'Use a safer command or obtain explicit user confirmation before executing.',
               onNonInteractive: cmdRes.onNonInteractive,
               targetType: cmdRes.category ?? 'terminal.command',
-            })
+            }), nextSubmitState)
             if (mapped !== undefined) return mapped
           }
-          trackTerminalSession(termId, {
-            cwd: state.cwd,
-            pendingLine: '',
-            dirUnknown: state.dirUnknown || hasDirChange,
-          })
+          trackTerminalSession(termId, nextSubmitState)
         }
       }
 
@@ -1386,6 +1391,6 @@ export function applySecurityGuard(
       return sessionTracker !== undefined ? sessionTracker.snapshot() : { paths: [], hosts: [] }
     },
     reloadSessionAllowances(): void { sessionTracker?.reload(); trustedTracker?.reload() },
-    dispose(): void { unsubPolicy(); sessionTracker?.dispose(); trustedTracker?.dispose(); policyStore.dispose() },
+    dispose(): void { unsubPolicy(); terminalSessions.clear(); sessionTracker?.dispose(); trustedTracker?.dispose(); policyStore.dispose() },
   }
 }

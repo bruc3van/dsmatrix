@@ -125,12 +125,13 @@ export function containsBinaryBytes(buf: Buffer): boolean {
   let controlCount = 0
   for (let i = 0; i < buf.byteLength; i += 1) {
     const b = buf[i] ?? 0
-    if (b === 0x00) return true
-    if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
+    if (b === 0x00 || (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d)) {
       controlCount += 1
     }
   }
-  if (controlCount * 20 > buf.byteLength) return true
+  // Require both density (>5%) and an absolute count (>=4) so a few injected NUL/control bytes
+  // in plaintext credentials cannot spoof a binary attachment.
+  if (controlCount >= 4 && controlCount * 20 > buf.byteLength) return true
   const trimmed = stripIncompleteTrailingUtf8(buf)
   try {
     FATAL_UTF8_DECODER.decode(trimmed)
@@ -230,12 +231,7 @@ function addAttachmentDataSlot(
       return
     }
     // Unknown data URI MIME or non-strict base64 payload: keep fail-closed plaintext scan.
-    slots.push({
-      get: () => String(container[field] ?? ''),
-      set: (next) => { container[field] = next },
-      isHistorical,
-      targetType,
-    })
+    pushStringSlot(container, field, isHistorical, targetType, slots)
     return
   }
 
@@ -777,22 +773,7 @@ function collectMcpResultSlots(
       }
     }
   }
-  for (const key of Object.keys(resObj)) {
-    if (key === 'content' || key === 'structuredContent' || key === 'contents' || key === 'messages' || key === 'isError') {
-      continue
-    }
-    const val = resObj[key]
-    if (typeof val === 'string') {
-      slots.push({
-        get: () => String(resObj[key] ?? ''),
-        set: (next) => { resObj[key] = next },
-        isHistorical: false,
-        targetType: `${targetPrefix}.${key}`,
-      })
-    } else if (val !== null && typeof val === 'object') {
-      walkJsonStringSlots(val, `${targetPrefix}.${key}`, slots, state)
-    }
-  }
+  collectExtraObjectSlots(resObj, MCP_RESULT_KNOWN_KEYS, targetPrefix, slots, state)
 }
 
 export function extractMcpMessageSlots(msg: Record<string, unknown>): McpExtractedSlots {
@@ -806,43 +787,10 @@ export function extractMcpMessageSlots(msg: Record<string, unknown>): McpExtract
       if (rec['arguments'] !== undefined) {
         walkJsonStringSlots(rec['arguments'], `mcp.${method}.arguments`, slots, state)
       }
-      for (const key of Object.keys(rec)) {
-        if (key === 'arguments' || key === 'name') continue
-        const val = rec[key]
-        if (typeof val === 'string') {
-          slots.push({
-            get: () => String(rec[key] ?? ''),
-            set: (next) => { rec[key] = next },
-            isHistorical: false,
-            targetType: `mcp.${method}.${key}`,
-          })
-        } else if (val !== null && typeof val === 'object') {
-          walkJsonStringSlots(val, `mcp.${method}.${key}`, slots, state)
-        }
-      }
+      collectExtraObjectSlots(rec, MCP_ARGS_KNOWN_KEYS, `mcp.${method}`, slots, state)
     } else if (method === 'resources/read') {
-      if (typeof rec['uri'] === 'string') {
-        slots.push({
-          get: () => String(rec['uri'] ?? ''),
-          set: (next) => { rec['uri'] = next },
-          isHistorical: false,
-          targetType: 'mcp.resources/read.uri',
-        })
-      }
-      for (const key of Object.keys(rec)) {
-        if (key === 'uri') continue
-        const val = rec[key]
-        if (typeof val === 'string') {
-          slots.push({
-            get: () => String(rec[key] ?? ''),
-            set: (next) => { rec[key] = next },
-            isHistorical: false,
-            targetType: `mcp.resources/read.${key}`,
-          })
-        } else if (val !== null && typeof val === 'object') {
-          walkJsonStringSlots(val, `mcp.resources/read.${key}`, slots, state)
-        }
-      }
+      if (typeof rec['uri'] === 'string') pushStringSlot(rec, 'uri', false, 'mcp.resources/read.uri', slots)
+      collectExtraObjectSlots(rec, MCP_URI_KNOWN_KEYS, 'mcp.resources/read', slots, state)
     } else {
       const targetPrefix = method !== '' ? `mcp.${method}` : 'mcp.params'
       walkJsonStringSlots(rec, targetPrefix, slots, state)
@@ -855,6 +803,55 @@ export function extractMcpMessageSlots(msg: Record<string, unknown>): McpExtract
     collectMcpErrorSlots(msg['error'], 'mcp.request.error', slots, state)
   }
   return { slots, depthTruncated: state.depthTruncated }
+}
+
+const MCP_RESULT_KNOWN_KEYS = new Set(['content', 'structuredContent', 'contents', 'messages', 'isError'])
+const MCP_ARGS_KNOWN_KEYS = new Set(['arguments', 'name'])
+const MCP_URI_KNOWN_KEYS = new Set(['uri'])
+const MCP_ENVELOPE_KNOWN_KEYS = new Set(['jsonrpc', 'id', 'method', 'error', 'params', 'result'])
+
+function pushStringSlot(
+  container: Record<string, unknown>,
+  key: string,
+  isHistorical: boolean,
+  targetType: string,
+  slots: GatewayDlpTextSlot[],
+): void {
+  slots.push({ get: () => String(container[key] ?? ''), set: (next) => { container[key] = next }, isHistorical, targetType })
+}
+
+function collectExtraObjectSlots(
+  obj: Record<string, unknown>,
+  skipKeys: ReadonlySet<string>,
+  targetPrefix: string,
+  slots: GatewayDlpTextSlot[],
+  state: { depthTruncated: boolean },
+): void {
+  for (const key of Object.keys(obj)) {
+    if (skipKeys.has(key)) continue
+    const val = obj[key]
+    if (typeof val === 'string') {
+      pushStringSlot(obj, key, false, `${targetPrefix}.${key}`, slots)
+    } else if (val !== null && typeof val === 'object') {
+      walkJsonStringSlots(val, `${targetPrefix}.${key}`, slots, state)
+    }
+  }
+}
+
+function applySpanRedactions(
+  text: string,
+  ranges: ReadonlyArray<{ readonly start: number; readonly end: number; readonly placeholder: string }>,
+): string {
+  let cursor = 0
+  const pieces: string[] = []
+  for (const r of ranges) {
+    if (r.start < cursor) continue
+    pieces.push(text.slice(cursor, r.start))
+    pieces.push(r.placeholder)
+    cursor = r.end
+  }
+  pieces.push(text.slice(cursor))
+  return pieces.join('')
 }
 
 function extractSingleMcpResponseSlots(
@@ -873,14 +870,22 @@ function extractSingleMcpResponseSlots(
   if (rec['result'] !== undefined) {
     collectMcpResultSlots(rec['result'], 'mcp.response', slots, state)
   }
+  collectExtraObjectSlots(rec, MCP_ENVELOPE_KNOWN_KEYS, 'mcp.response', slots, state)
 }
 
 export function extractMcpResponseSlots(payload: unknown): McpExtractedSlots {
   const slots: GatewayDlpTextSlot[] = []
   const state = { depthTruncated: false }
   if (Array.isArray(payload)) {
-    for (const entry of payload) {
-      extractSingleMcpResponseSlots(entry, slots, state)
+    for (let i = 0; i < payload.length; i += 1) {
+      const entry = payload[i]
+      if (typeof entry === 'string') {
+        slots.push({ get: () => String(payload[i] ?? ''), set: (next) => { payload[i] = next }, isHistorical: false, targetType: 'mcp.response.item' })
+      } else if (Array.isArray(entry)) {
+        walkJsonStringSlots(entry, 'mcp.response.item', slots, state)
+      } else {
+        extractSingleMcpResponseSlots(entry, slots, state)
+      }
     }
   } else {
     extractSingleMcpResponseSlots(payload, slots, state)
@@ -971,15 +976,10 @@ export async function inspectGatewaySlots(options: {
           return eff === 'redact'
         })
         if (redactedMatches.length > 0) {
-          let cursor = 0
-          const pieces: string[] = []
-          for (const m of redactedMatches) {
-            pieces.push(original.slice(cursor, m.secretStart))
-            pieces.push(m.placeholder)
-            cursor = m.secretEnd
-          }
-          pieces.push(original.slice(cursor))
-          const nextValue = pieces.join('')
+          const nextValue = applySpanRedactions(
+            original,
+            redactedMatches.map(m => ({ start: m.secretStart, end: m.secretEnd, placeholder: m.placeholder })),
+          )
           if (nextValue !== original) {
             slot.set(nextValue)
             rewroteBody = true
@@ -989,9 +989,17 @@ export async function inspectGatewaySlots(options: {
 
       if (crossFrameTails !== undefined && slot.preTruncated !== true) {
         const currentText = slot.get()
-        const prevTail = crossFrameTails.get(slot.targetType) ?? ''
+        const tailKeys: string[] = [slot.targetType]
+        if (slot.targetType.startsWith('mcp.response')) {
+          tailKeys.push('__mcp_stream_tail__')
+        }
         let boundaryBlocked = false
-        if (prevTail.length > 0 && currentText.length > 0) {
+        const boundaryRedacts: Array<{ start: number; end: number; placeholder: string }> = []
+        const seenPrevTails = new Set<string>()
+        for (const tailKey of tailKeys) {
+          const prevTail = crossFrameTails.get(tailKey) ?? ''
+          if (prevTail.length === 0 || currentText.length === 0 || seenPrevTails.has(prevTail)) continue
+          seenPrevTails.add(prevTail)
           const boundary = scanCrossChunkBoundary(dlp.engine, prevTail, currentText, {
             hmacKey: dlp.hmacKey,
             excludePublicExamples,
@@ -1008,15 +1016,23 @@ export async function inspectGatewaySlots(options: {
               boundaryBlocked = true
             } else if (effectiveAction === 'redact') {
               anyRedacted = true
-              if (!anyBlocked) {
-                slot.set(currentText.slice(0, item.currentStart) + item.match.placeholder + currentText.slice(item.currentEnd))
-                rewroteBody = true
-              }
+              boundaryRedacts.push({ start: item.currentStart, end: item.currentEnd, placeholder: item.match.placeholder })
             }
           }
         }
-        if (anyBlocked || boundaryBlocked) crossFrameTails.delete(slot.targetType)
-        else updateCrossFrameTail(crossFrameTails, slot.targetType, slot.get())
+        if (!anyBlocked && boundaryRedacts.length > 0) {
+          boundaryRedacts.sort((a, b) => a.start - b.start || b.end - a.end)
+          const nextValue = applySpanRedactions(currentText, boundaryRedacts)
+          if (nextValue !== currentText) {
+            slot.set(nextValue)
+            rewroteBody = true
+          }
+        }
+        const finalSlotText = slot.get()
+        for (const tailKey of tailKeys) {
+          if (anyBlocked || boundaryBlocked) crossFrameTails.delete(tailKey)
+          else updateCrossFrameTail(crossFrameTails, tailKey, finalSlotText)
+        }
       }
     }
   } catch (error) {

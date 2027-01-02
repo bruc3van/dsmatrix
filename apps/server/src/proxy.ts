@@ -672,7 +672,14 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         return
       }
       const type = upstream.headers.get('content-type') ?? 'application/json'
-      ctx.res.writeHead(upstream.status, { 'content-type': type, 'cache-control': 'no-store', ...fallbackFrom !== null && { 'x-dsmatrix-fallback-model': model } })
+      const upstreamEncoding = upstream.headers.get('content-encoding')?.trim() ?? ''
+      const hasUnsupportedEncoding = upstreamEncoding !== ''
+      ctx.res.writeHead(upstream.status, {
+        'content-type': type,
+        'cache-control': 'no-store',
+        ...(hasUnsupportedEncoding ? { 'content-encoding': upstreamEncoding } : {}),
+        ...fallbackFrom !== null && { 'x-dsmatrix-fallback-model': model },
+      })
       // Pass bytes through as they arrive; keep only the trailing ~24KB buffers to decode once at stream end.
       const TAIL_LIMIT_BYTES = 24_000
       const NON_STREAM_JSON_METERING_LIMIT = 4 * 1024 * 1024
@@ -696,9 +703,9 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let liveSseStop: string | undefined
       let liveSseError: string | undefined
       let liveSseDone = false
-      const isEventStream = stream && type.toLowerCase().includes('event-stream')
-      const sseDecoder = type.toLowerCase().includes('event-stream') ? new StringDecoder('utf8') : undefined
-      const observeEnabled = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
+      const isEventStream = stream && !hasUnsupportedEncoding && type.toLowerCase().includes('event-stream')
+      const sseDecoder = !hasUnsupportedEncoding && type.toLowerCase().includes('event-stream') ? new StringDecoder('utf8') : undefined
+      const observeEnabled = !hasUnsupportedEncoding && securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
       const MAX_OBSERVER_BUCKETS = 64
       const MAX_RESPONSE_JSON_OBSERVE_BYTES = 2 * 1024 * 1024
       const observerBuckets = new Map<string, ReturnType<typeof createResponseDlpObserver>>()
@@ -1017,7 +1024,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
                 pushObserved('raw', responseTextDecoder.write(buf))
               }
             }
-            if (!isEventStream && !nonStreamMeterOverflow) {
+            if (!isEventStream && !hasUnsupportedEncoding && !nonStreamMeterOverflow) {
               if (nonStreamMeterBytes + buf.length <= NON_STREAM_JSON_METERING_LIMIT && budget.totalBufferedBytes + buf.length <= budget.maxTotalBufferBytes) {
                 nonStreamMeterChunks.push(buf)
                 nonStreamMeterBytes += buf.length

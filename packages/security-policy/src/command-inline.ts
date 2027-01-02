@@ -832,7 +832,7 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
         if (sawCFlag && nextScript !== undefined) scripts.push(nextScript)
         break
       }
-      if (v === '-o' || v === '+o') {
+      if (v === '-o' || v === '+o' || v === '-O' || v === '+O') {
         i += 1
         continue
       }
@@ -850,7 +850,7 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
       const v = args[i]?.value
       if (v === undefined) break
       if (v === '--') break
-      if ((v === '--command' || isShortFlagContaining(v, 'c')) && args[i + 1] !== undefined) {
+      if (v === '--command' && args[i + 1] !== undefined) {
         const scriptArg = args[i + 1]
         if (scriptArg !== undefined) scripts.push(scriptArg.value)
         break
@@ -859,20 +859,36 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
         scripts.push(v.slice('--command='.length))
         break
       }
+      if (!v.startsWith('--')) {
+        const attachedSuC = /^-[a-zA-Z]*c([\s\S]*)$/u.exec(v)
+        if (attachedSuC !== null) {
+          const inlineRest = attachedSuC[1] ?? ''
+          const script = inlineRest !== '' ? inlineRest : args[i + 1]?.value
+          if (script !== undefined) scripts.push(script)
+          break
+        }
+      }
     }
   } else if (cmd === 'pwsh' || cmd === 'powershell') {
     for (let i = 0; i < args.length; i += 1) {
       const lower = (args[i]?.value ?? '').toLowerCase()
-      if ((lower === '-c' || lower === '-command') && args[i + 1] !== undefined) {
+      if (/^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/iu.test(lower) && args[i + 1] !== undefined) {
         scripts.push(args.slice(i + 1).map(t => t.value).join(' '))
         break
       }
     }
   } else if (cmd === 'cmd') {
     for (let i = 0; i < args.length; i += 1) {
-      const lower = (args[i]?.value ?? '').toLowerCase()
+      const rawArg = args[i]?.value ?? ''
+      const lower = rawArg.toLowerCase()
       if ((lower === '/c' || lower === '/k') && args[i + 1] !== undefined) {
         scripts.push(args.slice(i + 1).map(t => t.value).join(' '))
+        break
+      }
+      const attachedCmd = /^\/[ck]([\s\S]+)$/iu.exec(rawArg)
+      if (attachedCmd !== null) {
+        const tail = [attachedCmd[1] ?? '', ...args.slice(i + 1).map(t => t.value)].join(' ').trim()
+        if (tail !== '') scripts.push(tail)
         break
       }
     }
@@ -898,11 +914,11 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
     }
   } else if (cmd === 'node') {
     const nodeValueFlags = new Set([
-      '-r', '--require', '--import', '--loader', '--conditions', '-C',
+      '-r', '--require', '--import', '--loader', '--experimental-loader', '--conditions', '-C',
       '--env-file', '--env-file-if-exists', '--input-type', '--max-old-space-size',
       '--dns-result-order', '--inspect-brk', '--title', '--redirect-warnings',
       '--openssl-config', '--icu-data-dir', '--diagnostic-dir', '--report-dir',
-      '--cpu-prof-dir', '--heap-prof-dir',
+      '--cpu-prof-dir', '--heap-prof-dir', '--test-reporter', '--watch-path',
     ])
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]?.value
@@ -911,14 +927,7 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
         i += 1
         continue
       }
-      if (
-        v === '-e'
-        || v === '--eval'
-        || v === '-p'
-        || v === '--print'
-        || isShortFlagContaining(v, 'e')
-        || isShortFlagContaining(v, 'p')
-      ) {
+      if (v === '--eval' || v === '--print') {
         const script = args[i + 1]?.value
         if (script !== undefined) scripts.push(script)
         break
@@ -926,6 +935,15 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
       if (v.startsWith('--eval=') || v.startsWith('--print=')) {
         scripts.push(v.slice(v.indexOf('=') + 1))
         break
+      }
+      if (!v.startsWith('--')) {
+        const combinedNodeEp = /^-[a-zA-Z]*[ep]([\s\S]*)$/u.exec(v)
+        if (combinedNodeEp !== null) {
+          const inlineRest = combinedNodeEp[1] ?? ''
+          const script = inlineRest !== '' ? inlineRest : args[i + 1]?.value
+          if (script !== undefined) scripts.push(script)
+          break
+        }
       }
       if (!v.startsWith('-')) break
     }

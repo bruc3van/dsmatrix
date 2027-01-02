@@ -392,8 +392,9 @@ async function handleUpstreamResponseWithDlp(
   const type = rawType !== null && rawType.trim() !== '' ? rawType : 'application/json'
   const mediaType = (rawType ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
   const rawEncoding = upstream.headers.get('content-encoding')?.trim().toLowerCase() ?? ''
-  const hasUnsupportedEncoding = rawEncoding !== ''
-    && rawEncoding.split(',').map(s => s.trim()).filter(Boolean).some(enc => !TRANSPARENT_CONTENT_ENCODINGS.has(enc))
+  const encodingParts = rawEncoding === '' ? [] : rawEncoding.split(',').map(s => s.trim()).filter(s => s !== '' && s !== 'identity')
+  const hasUnsupportedEncoding = encodingParts.length > 3
+    || encodingParts.some(enc => !TRANSPARENT_CONTENT_ENCODINGS.has(enc))
   const sessionId = upstream.headers.get('mcp-session-id')
   const enforcing = isDlpEnforcing(dlpCtx.dlp)
   const emptyPassThrough = (extraHeaders: Record<string, string> = {}, cutFlag = false): DlpStreamResult => {
@@ -491,6 +492,14 @@ async function handleUpstreamResponseWithDlp(
       await writeChunk('data: ' + JSON.stringify(refusal) + '\n\n')
     }
 
+    let terminatedByDlp = false
+    const failClosedTerminate = (errorCode?: string): void => {
+      terminatedByDlp = true
+      dlpBlocked = true
+      dlpErrorCode = errorCode ?? 'dlp_engine_unavailable'
+      abort.abort()
+    }
+
     const inspectAndWriteFrame = async (rawFrame: string, separator: string): Promise<void> => {
       const lines = rawFrame.split(/\r\n|\r|\n/u)
       const headerLines: string[] = []
@@ -511,6 +520,7 @@ async function handleUpstreamResponseWithDlp(
         const headerOutcome = await inspectFrameSlots(headerSlots)
         if (headerOutcome.verdict === 'block' || headerOutcome.verdict === 'error_fail_closed') {
           await writeBlockedFrame(null, headerOutcome.blockMessage, headerOutcome.errorCode, headerOutcome.eventId)
+          if (headerOutcome.verdict === 'error_fail_closed') failClosedTerminate(headerOutcome.errorCode)
           return
         }
         await writeChunk((headerOutcome.verdict === 'redact' && headerOutcome.rewroteBody ? headerLines.join('\n') : rawFrame) + separator)
@@ -523,6 +533,7 @@ async function handleUpstreamResponseWithDlp(
           const headerOutcome = await inspectFrameSlots(headerSlots)
           if (headerOutcome.verdict === 'block' || headerOutcome.verdict === 'error_fail_closed') {
             await writeBlockedFrame(null, headerOutcome.blockMessage, headerOutcome.errorCode, headerOutcome.eventId)
+            if (headerOutcome.verdict === 'error_fail_closed') failClosedTerminate(headerOutcome.errorCode)
             return
           }
           if (headerOutcome.verdict === 'redact' && headerOutcome.rewroteBody) {
@@ -549,6 +560,7 @@ async function handleUpstreamResponseWithDlp(
         ])
         if (plainOutcome.verdict === 'block' || plainOutcome.verdict === 'error_fail_closed') {
           await writeBlockedFrame(null, plainOutcome.blockMessage, plainOutcome.errorCode, plainOutcome.eventId)
+          if (plainOutcome.verdict === 'error_fail_closed') failClosedTerminate(plainOutcome.errorCode)
           return
         }
         if (plainOutcome.verdict === 'redact' && plainOutcome.rewroteBody) {
@@ -573,6 +585,7 @@ async function handleUpstreamResponseWithDlp(
       const outcome = await inspectFrameSlots(combinedSlots, extracted.depthTruncated)
       if (outcome.verdict === 'block' || outcome.verdict === 'error_fail_closed') {
         await writeBlockedFrame(parsedFrame, outcome.blockMessage, outcome.errorCode, outcome.eventId)
+        if (outcome.verdict === 'error_fail_closed') failClosedTerminate(outcome.errorCode)
         return
       }
       if (outcome.verdict === 'redact' && outcome.rewroteBody) {
@@ -591,7 +604,6 @@ async function handleUpstreamResponseWithDlp(
     const decoder = new StringDecoder('utf8')
     let frameBuf = ''
     let sseReservedBytes = 0
-    let terminatedByDlp = false
     let oversizedAuditMode = false
     let oversizedObserver: ReturnType<typeof createResponseDlpObserver> | undefined
 
@@ -650,8 +662,14 @@ async function handleUpstreamResponseWithDlp(
             const sep = frameBuf.slice(delim.index, delim.index + delim.len)
             frameBuf = frameBuf.slice(delim.index + delim.len)
             await inspectAndWriteFrame(rawFrame, sep)
+            if (terminatedByDlp) {
+              frameBuf = ''
+              releaseSseBytes()
+              break
+            }
             delim = findFrameDelimiter(frameBuf)
           }
+          if (terminatedByDlp) break
 
           const remainingBytes = Buffer.byteLength(frameBuf, 'utf8')
           const withinGlobalBudget = syncSseBytes(remainingBytes)
@@ -1103,6 +1121,7 @@ async function handleUpstreamResponseWithDlp(
           'content-type': type,
           'content-length': String(rawBuf.byteLength),
           'cache-control': 'no-store',
+          ...hasUnsupportedEncoding && { 'content-encoding': rawEncoding },
           ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
         }
         return {

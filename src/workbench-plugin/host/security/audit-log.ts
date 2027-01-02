@@ -127,7 +127,8 @@ export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
           && !currentStat.isSymbolicLink()
           && currentStat.ino === st.ino
           && currentStat.mtimeMs === st.mtimeMs
-          && (existingContent === undefined || currentContent === existingContent)
+          && existingContent !== undefined
+          && currentContent === existingContent
         ) {
           safeUnlinkLock(lockPath)
         }
@@ -136,10 +137,15 @@ export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
       Atomics.wait(QUEUE_LOCK_WAIT_ARRAY, 0, 0, 15)
     }
   }
+  if (!acquired) {
+    throw Object.assign(new Error(`Timed out acquiring queue file lock: ${lockPath}`), {
+      code: 'ERR_QUEUE_LOCK_TIMEOUT',
+    })
+  }
   try {
     return fn()
   } finally {
-    if (acquired && safeReadLockContent(lockPath) === lockToken) {
+    if (safeReadLockContent(lockPath) === lockToken) {
       safeUnlinkLock(lockPath)
     }
   }
@@ -182,9 +188,14 @@ function pruneOldAuditFiles(auditDir: string, nowMs = Date.now()): void {
   for (const entry of safeReaddir(auditDir)) {
     if (!entry.endsWith('.jsonl')) continue
     const full = join(auditDir, entry)
-    const st = safeStat(full)
-    if (st !== undefined && st.mtimeMs < cutoff) {
-      safeRemoveFile(full)
+    const st = safeLstat(full)
+    if (st === undefined) continue
+    if (st.isSymbolicLink()) {
+      safeUnlinkLock(full)
+      continue
+    }
+    if (st.isFile() && st.mtimeMs < cutoff) {
+      safeUnlinkLock(full)
     }
   }
 }

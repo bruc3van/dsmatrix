@@ -713,6 +713,11 @@ function maybeDecompressResponseStream(
   res.once('error', (err) => {
     failPipeline(err instanceof Error ? err : new Error(String(err)))
   })
+  res.once('close', () => {
+    if (!destroyed && !res.readableEnded) {
+      failPipeline(new Error('upstream_stream_closed_prematurely'))
+    }
+  })
   output.once('close', () => {
     if (!destroyed) destroyAll()
   })
@@ -799,7 +804,7 @@ export async function safeOutboundFetch(
     }, (res) => {
       const status = res.statusCode ?? 0
       if (status >= 300 && status < 400 && init.redirect !== 'manual') {
-        res.resume()
+        res.destroy()
         if (!settled) {
           settled = true
           cleanupAbort()

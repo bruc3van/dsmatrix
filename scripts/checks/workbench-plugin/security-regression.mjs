@@ -419,9 +419,17 @@ export async function runSecurityPolicyRegressions(mountToolsContext) {
     assert.equal(isLockOwnerPidAlive(process.pid), true, 'current process PID must be alive')
     assert.equal(isLockOwnerPidAlive(999999999), false, 'non-existent PID must be dead')
 
-    // Remote host/container lock token with fresh mtime must not be treated as dead via local ESRCH.
+    // Remote host/container lock token with fresh mtime must not be treated as dead via local ESRCH,
+    // and contending on an unexpired active lock must throw ERR_QUEUE_LOCK_TIMEOUT instead of running unlocked.
     writeFileSync(lockFile, '999999999:deadbeef:00000000', { mode: 0o600 })
     assert.equal(isFreshQueueFileLock(lockTarget), true, 'fresh remote-host lock must stay fresh despite local ESRCH')
+    let ranUnlocked = false
+    assert.throws(
+      () => withQueueFileLock(lockTarget, () => { ranUnlocked = true; return 'bad' }),
+      (err) => err?.code === 'ERR_QUEUE_LOCK_TIMEOUT',
+      'withQueueFileLock must throw ERR_QUEUE_LOCK_TIMEOUT instead of executing unlocked after deadline',
+    )
+    assert.equal(ranUnlocked, false, 'callback must never execute when queue file lock is not acquired')
     const remoteOldDate = new Date(Date.now() - 20_000)
     utimesSync(lockFile, remoteOldDate, remoteOldDate)
     assert.equal(isFreshQueueFileLock(lockTarget), false, 'expired remote-host lock must recover by mtime')
