@@ -8,7 +8,7 @@ import {
 import { join } from 'node:path'
 import { normalizePathForCompare, resolvePathWithNonExistentTail } from '@dsmatrix/security-policy'
 import { writeAtomicFile } from '../../../pro/atomic-file.ts'
-import { withQueueFileLock } from './audit-log.ts'
+import { isFreshQueueFileLock, withQueueFileLock } from './audit-log.ts'
 
 export const PERSONAL_TRUSTED_ALLOWANCES_FILENAME = 'security-trusted-allowances.json'
 export const ENV_RULE_IDS: ReadonlySet<string> = new Set(['builtin.env.file', 'builtin.env.local', 'builtin.env.scoped-local'])
@@ -33,13 +33,7 @@ function sleepSync(ms: number): void {
 }
 
 function isFreshWriteLockPresent(filePath: string): boolean {
-  try {
-    const st = statSync(`${filePath}.lock`)
-    return Date.now() - Number(st.mtimeMs) <= ACTIVE_WRITE_LOCK_MAX_AGE_MS
-  } catch (_noLock) {
-    // Missing or inaccessible lock file indicates no active writer.
-    return false
-  }
+  return isFreshQueueFileLock(filePath, ACTIVE_WRITE_LOCK_MAX_AGE_MS)
 }
 
 type RawTrustedReadResult =
@@ -116,7 +110,12 @@ function fileSignature(filePath: string): string {
 function normalizeTrustedPathKey(rawTarget: string): string {
   const trimmed = rawTarget.trim()
   if (trimmed === '') return ''
-  return trimmed.startsWith('read:') ? trimmed : `read:${trimmed}`
+  // Persistent trusted allowances are strictly read-only; reject write:/delete: prefixes.
+  if (/^(?:write|delete):/iu.test(trimmed)) return ''
+  const body = trimmed.startsWith('read:') ? trimmed.slice('read:'.length).trim() : trimmed
+  if (body === '') return ''
+  const normalized = normalizePathForCompare(body)
+  return normalized === '' ? '' : `read:${normalized}`
 }
 
 function normalizeTrustedHostname(raw: string): string {
@@ -140,7 +139,7 @@ export function normalizeTrustedWorkspaceDir(rawDir: string): string {
   return resolved.ok ? resolved.resolved : normalizePathForCompare(trimmed)
 }
 
-function normalizeEntries(raw: unknown): TrustedAllowanceEntry[] {
+function normalizeEntries(raw: unknown, mode: 'path' | 'workspace-env' | 'host' = 'host'): TrustedAllowanceEntry[] {
   if (!Array.isArray(raw)) return []
   const out: TrustedAllowanceEntry[] = []
   const seen = new Set<string>()
@@ -148,7 +147,14 @@ function normalizeEntries(raw: unknown): TrustedAllowanceEntry[] {
     if (out.length >= MAX_TRUSTED_ENTRIES) break
     if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
     const rec = item as Record<string, unknown>
-    const target = typeof rec['target'] === 'string' ? rec['target'].trim() : ''
+    const rawTarget = typeof rec['target'] === 'string' ? rec['target'].trim() : ''
+    let target = rawTarget
+    if (mode === 'path') {
+      if (!rawTarget.startsWith('read:')) continue
+      target = normalizeTrustedPathKey(rawTarget)
+    } else if (mode === 'host') {
+      target = normalizeTrustedHostname(rawTarget)
+    }
     const displayTarget = typeof rec['displayTarget'] === 'string' ? rec['displayTarget'].trim() : target
     const ruleId = typeof rec['ruleId'] === 'string' ? rec['ruleId'].trim() : ''
     const addedAt = typeof rec['addedAt'] === 'string' ? rec['addedAt'] : new Date().toISOString()
@@ -180,9 +186,9 @@ function readTrustedUnlocked(clientHome: string, preserveOnTransient = false): P
   return {
     version: 1,
     updatedAt: typeof rec['updatedAt'] === 'string' ? rec['updatedAt'] : new Date().toISOString(),
-    trustedPaths: normalizeEntries(rec['trustedPaths']),
-    trustedWorkspaceEnvs: normalizeEntries(rec['trustedWorkspaceEnvs']),
-    trustedHosts: normalizeEntries(rec['trustedHosts']),
+    trustedPaths: normalizeEntries(rec['trustedPaths'], 'path'),
+    trustedWorkspaceEnvs: normalizeEntries(rec['trustedWorkspaceEnvs'], 'workspace-env'),
+    trustedHosts: normalizeEntries(rec['trustedHosts'], 'host'),
   }
 }
 
@@ -249,17 +255,23 @@ export function removePersonalTrustedAllowance(
   const filePath = join(clientHome, PERSONAL_TRUSTED_ALLOWANCES_FILENAME)
   return withQueueFileLock(filePath, () => {
     const current = readTrustedUnlocked(clientHome, false)
+    const normTarget = targetKind === 'path'
+      ? normalizeTrustedPathKey(target)
+      : targetKind === 'workspace-env'
+        ? normalizeTrustedWorkspaceDir(target)
+        : normalizeTrustedHostname(target)
+    const matchesTarget = (item: TrustedAllowanceEntry): boolean => item.target === target || (normTarget !== '' && item.target === normTarget)
     const nextState: PersonalTrustedAllowanceState = {
       version: 1,
       updatedAt: new Date().toISOString(),
       trustedPaths: targetKind === 'path'
-        ? current.trustedPaths.filter((item) => item.target !== target)
+        ? current.trustedPaths.filter((item) => !matchesTarget(item))
         : current.trustedPaths,
       trustedWorkspaceEnvs: targetKind === 'workspace-env'
-        ? current.trustedWorkspaceEnvs.filter((item) => item.target !== target)
+        ? current.trustedWorkspaceEnvs.filter((item) => !matchesTarget(item))
         : current.trustedWorkspaceEnvs,
       trustedHosts: targetKind === 'host'
-        ? current.trustedHosts.filter((item) => item.target !== target)
+        ? current.trustedHosts.filter((item) => !matchesTarget(item))
         : current.trustedHosts,
     }
     writeAtomicFile(filePath, JSON.stringify(nextState, null, 2) + '\n')

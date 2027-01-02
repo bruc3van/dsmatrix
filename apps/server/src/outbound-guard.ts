@@ -22,6 +22,7 @@ import https from 'node:https'
 import net from 'node:net'
 import { Readable } from 'node:stream'
 import tls from 'node:tls'
+import zlib from 'node:zlib'
 import { assertSafeImEndpointUrl, isBlockedIpAddress } from '@dsmatrix/im-adapters'
 import { HttpError } from './http.ts'
 
@@ -46,8 +47,18 @@ export interface OutboundGuardOptions extends OutboundPolicyConfigLike {
 const CLOUD_METADATA_IPV4 = new Set([
   '169.254.169.254',
   '169.254.170.2',
+  '169.254.170.23',
   '100.100.100.200',
 ])
+
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+])
+
+export function isCloudMetadataHost(rawHostname: string): boolean {
+  return CLOUD_METADATA_HOSTS.has(normalizeHost(rawHostname))
+}
 
 const INTERNAL_CONTROL_PLANE_HOSTS = new Set([
   'localhost',
@@ -237,12 +248,18 @@ export function isInternalControlPlaneHost(
 ): boolean {
   const host = normalizeHost(rawHostname)
   if (host === '' || INTERNAL_CONTROL_PLANE_HOSTS.has(host) || host.endsWith('.localhost')) return true
+  const bareIp = stripZoneId(host)
+  let embeddedIpv4: string | undefined
+  if (net.isIP(bareIp) === 6) {
+    const groups = parseIpv6Groups(bareIp)
+    if (groups !== undefined) embeddedIpv4 = extractEmbeddedIpv4FromIpv6(groups)
+  }
   const extraServiceLabels = new Set<string>()
   if (extraControlPlaneHosts !== undefined) {
     for (const extra of extraControlPlaneHosts) {
       const cleanExtra = normalizeHost(extra)
       if (cleanExtra === '') continue
-      if (host === cleanExtra) return true
+      if (host === cleanExtra || (embeddedIpv4 !== undefined && embeddedIpv4 === cleanExtra)) return true
       if (net.isIP(stripZoneId(cleanExtra)) !== 0) continue
       const extraLabels = cleanExtra.split('.')
       const extraFirst = extraLabels[0] ?? ''
@@ -317,7 +334,7 @@ export function parseAllowedPrivateHosts(raw: string | undefined): string[] {
     if (cleanHost === '') {
       throw new Error(`DSMATRIX_ALLOWED_PRIVATE_HOSTS contains invalid host entry: ${entry}`)
     }
-    if (net.isIP(stripZoneId(cleanHost)) !== 0 && isCloudMetadataIp(cleanHost)) {
+    if (isCloudMetadataHost(cleanHost) || (net.isIP(stripZoneId(cleanHost)) !== 0 && isCloudMetadataIp(cleanHost))) {
       throw new Error(`DSMATRIX_ALLOWED_PRIVATE_HOSTS must not allow cloud metadata address: ${entry}`)
     }
     // Preserve explicit `:80` (which WHATWG URL strips under http://) by checking under https:// as well.
@@ -404,9 +421,12 @@ function collectDynamicControlPlaneHosts(config: OutboundPolicyConfigLike): stri
  * Public internet domains still require HTTPS unless explicitly listed in `allowedPrivateHosts`.
  */
 export function isPrivateHttpAllowedForUrl(parsed: URL, options: OutboundPolicyConfigLike = {}): boolean {
-  if (isHostInPrivateAllowlist(parsed, options.allowedPrivateHosts)) return true
   const mode = resolveOutboundPolicyMode(options)
   const cleanHost = normalizeHost(parsed.hostname)
+  if (mode !== 'allow-all' && (isCloudMetadataHost(cleanHost) || (net.isIP(stripZoneId(cleanHost)) !== 0 && isCloudMetadataIp(cleanHost)))) {
+    return false
+  }
+  if (isHostInPrivateAllowlist(parsed, options.allowedPrivateHosts)) return true
   if (!isPrivateOrIntranetHost(cleanHost)) return false
   if (mode === 'allow-all') return true
   if (mode === 'intranet') {
@@ -495,6 +515,9 @@ export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundGua
   if (mode === 'allow-all') return parsed
 
   const cleanHost = normalizeHost(parsed.hostname)
+  if (isCloudMetadataHost(cleanHost)) {
+    throw new HttpError(400, 'blocked_outbound_host', 'Outbound target points to a cloud metadata host')
+  }
   const extraHosts = options.extraControlPlaneHosts ?? collectDynamicControlPlaneHosts(options)
   if (mode === 'intranet' && isInternalControlPlaneHost(cleanHost, extraHosts)) {
     throw new HttpError(400, 'blocked_outbound_host', 'Outbound target points to an internal control-plane host')
@@ -535,7 +558,14 @@ function createPinnedLookup(mode: IpCheckMode): net.LookupFunction {
   return (hostname, options, callback) => {
     const cleanHost = normalizeHost(hostname)
     const wantAll = options.all === true
-    dns.lookup(cleanHost, { all: true, verbatim: options.verbatim }, (err, addresses) => {
+    const lookupOpts: dns.LookupAllOptions = {
+      all: true,
+      ...(options.family === 4 || options.family === 6 ? { family: options.family } : {}),
+      ...(options.hints !== undefined ? { hints: options.hints } : {}),
+      ...(options.verbatim !== undefined ? { verbatim: options.verbatim } : {}),
+      ...(options.order !== undefined ? { order: options.order } : {}),
+    }
+    dns.lookup(cleanHost, lookupOpts, (err, addresses) => {
       if (err !== null) {
         callback(err, wantAll ? [] : '', 0)
         return
@@ -560,33 +590,67 @@ function createPinnedLookup(mode: IpCheckMode): net.LookupFunction {
   }
 }
 
-const customCaAgents = new Map<string, https.Agent>()
-
-function getCustomCaAgent(tlsCaPem: string): https.Agent {
-  const existing = customCaAgents.get(tlsCaPem)
-  if (existing !== undefined) return existing
+function getCustomCaBundle(tlsCaPem: string): readonly string[] {
   const tlsWithGetCa = tls as typeof tls & {
     getCACertificates?: (type?: 'default' | 'system' | 'bundled' | 'extra') => readonly string[]
   }
   const baseCas = typeof tlsWithGetCa.getCACertificates === 'function'
     ? tlsWithGetCa.getCACertificates('default')
     : tls.rootCertificates
-  const agent = new https.Agent({ ca: [...baseCas, tlsCaPem], keepAlive: true })
-  if (customCaAgents.size >= 8) {
-    const oldestKey = customCaAgents.keys().next().value
-    if (oldestKey !== undefined) {
-      customCaAgents.get(oldestKey)?.destroy()
-      customCaAgents.delete(oldestKey)
-    }
+  return [...baseCas, tlsCaPem]
+}
+
+const SUPPORTED_ENCODINGS = new Set(['gzip', 'x-gzip', 'deflate', 'br'])
+
+function maybeDecompressResponseStream(
+  res: http.IncomingMessage,
+  headers: Headers,
+): { stream: Readable; destroy: (reason: Error) => void } {
+  const rawEncoding = headers.get('content-encoding')
+  if (rawEncoding === null || rawEncoding.trim() === '') {
+    return { stream: res, destroy: (reason) => { res.destroy(reason) } }
   }
-  customCaAgents.set(tlsCaPem, agent)
-  return agent
+  const encodings = rawEncoding
+    .split(',')
+    .map(part => part.trim().toLowerCase())
+    .filter(part => part !== '' && part !== 'identity')
+  if (encodings.length === 0) {
+    headers.delete('content-encoding')
+    return { stream: res, destroy: (reason) => { res.destroy(reason) } }
+  }
+  if (encodings.length > 3 || !encodings.every(enc => SUPPORTED_ENCODINGS.has(enc))) {
+    // Keep unsupported encodings intact so downstream enforcing DLP can fail closed.
+    return { stream: res, destroy: (reason) => { res.destroy(reason) } }
+  }
+  const decoders: Array<ReturnType<typeof zlib.createGunzip> | ReturnType<typeof zlib.createInflate> | ReturnType<typeof zlib.createBrotliDecompress>> = []
+  let current: Readable = res
+  for (let i = encodings.length - 1; i >= 0; i -= 1) {
+    const enc = encodings[i]
+    const decoder = enc === 'br'
+      ? zlib.createBrotliDecompress()
+      : enc === 'deflate'
+        ? zlib.createInflate()
+        : zlib.createGunzip()
+    decoders.push(decoder)
+    current.on('error', (err) => { decoder.destroy(err) })
+    current = current.pipe(decoder)
+  }
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+  return {
+    stream: current,
+    destroy: (reason) => {
+      res.destroy(reason)
+      for (const dec of decoders) dec.destroy(reason)
+    },
+  }
 }
 
 /**
  * Outbound HTTP request helper that binds DNS SSRF validation directly to socket
- * connection establishment (no DNS rebinding TOCTOU), refuses 3xx redirects, and
- * honors an optional custom enterprise root CA (`tlsCaPem`) on HTTPS targets.
+ * connection establishment (no DNS rebinding TOCTOU), disables keep-alive pooling so
+ * pinned DNS lookup runs per connection, refuses 3xx redirects, transparently decodes
+ * standard HTTP compressions, and honors an optional custom enterprise root CA (`tlsCaPem`).
  * When callers pass a custom `fetchImpl` (e.g. local protocol stub in tests), it
  * validates the URL via `assertSafeOutboundUrl` and delegates with `redirect: 'error'`.
  */
@@ -622,6 +686,7 @@ export async function safeOutboundFetch(
     else if (init.body instanceof URLSearchParams) buf = Buffer.from(init.body.toString(), 'utf8')
     else if (Buffer.isBuffer(init.body)) buf = init.body
     else if (init.body instanceof Uint8Array) buf = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength)
+    else if (init.body instanceof ArrayBuffer) buf = Buffer.from(init.body)
     else throw new HttpError(400, 'invalid_body', 'Unsupported outbound request body type')
     bodyBuf = buf
     reqHeaders['content-length'] = String(buf.byteLength)
@@ -629,11 +694,11 @@ export async function safeOutboundFetch(
 
   return new Promise<Response>((resolveRes, rejectRes) => {
     let settled = false
-    let activeRes: http.IncomingMessage | undefined
+    let destroyResponse: ((reason: Error) => void) | undefined
     const onAbort = (): void => {
       const reason = init.signal?.reason instanceof Error ? init.signal.reason : new Error('request_aborted')
       req.destroy(reason)
-      activeRes?.destroy(reason)
+      destroyResponse?.(reason)
     }
     const cleanupAbort = (): void => {
       init.signal?.removeEventListener('abort', onAbort)
@@ -644,11 +709,11 @@ export async function safeOutboundFetch(
       path: parsed.pathname + parsed.search,
       method: init.method ?? 'GET',
       headers: reqHeaders,
+      agent: false,
       ...(mode !== 'allow-all' ? { lookup: createPinnedLookup(mode) } : {}),
       ...(isHttps && net.isIP(stripZoneId(cleanHost)) === 0 ? { servername: cleanHost } : {}),
-      ...(hasCustomCa ? { agent: getCustomCaAgent(options.tlsCaPem as string) } : {}),
+      ...(hasCustomCa ? { ca: [...getCustomCaBundle(options.tlsCaPem as string)] } : {}),
     }, (res) => {
-      activeRes = res
       const status = res.statusCode ?? 0
       if (status >= 300 && status < 400 && init.redirect !== 'manual') {
         res.resume()
@@ -668,7 +733,17 @@ export async function safeOutboundFetch(
         }
       }
       const nullBody = status === 101 || status === 204 || status === 205 || status === 304
-      const webStream = nullBody ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>)
+      let webStream: ReadableStream<Uint8Array> | null = null
+      if (nullBody) {
+        res.resume()
+        destroyResponse = (reason) => { res.destroy(reason) }
+      } else {
+        const decoded = maybeDecompressResponseStream(res, headers)
+        destroyResponse = decoded.destroy
+        webStream = Readable.toWeb(decoded.stream) as ReadableStream<Uint8Array>
+        decoded.stream.once('end', cleanupAbort)
+        decoded.stream.once('close', cleanupAbort)
+      }
       if (!settled) {
         settled = true
         res.once('end', cleanupAbort)

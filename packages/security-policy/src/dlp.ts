@@ -1,5 +1,11 @@
 import { createHmac } from 'node:crypto'
-import { hasZeroWidthChars, mapCleanSpanToOrig, stripZeroWidthWithMap } from './dlp-normalize.ts'
+import {
+  buildDynamicBacktrackProbes,
+  hasNestedQuantifier,
+  hasZeroWidthChars,
+  mapCleanSpanToOrig,
+  stripZeroWidthWithMap,
+} from './dlp-normalize.ts'
 import {
   tightenDlpAction,
   type DlpAction,
@@ -175,7 +181,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['authorization', 'cookie', 'set-cookie'],
-    pattern: '"(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^"\\r\\n]{8,4096})"|\'(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\'\\r\\n]{8,4096})\'|\\b(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,4096})',
+    pattern: '"(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^"\\r\\n]{8,4096})"|\'(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\'\\r\\n]{8,4096})\'|(?<![A-Za-z0-9])(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,4096})',
   },
   {
     id: 'auth-bearer-basic',
@@ -186,7 +192,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['bearer ', 'basic '],
-    pattern: '\\b(?:Bearer|Basic)\\s+(?!\\[REDACTED:|<REDACTED)([A-Za-z0-9._~+/=-]{12,4096})',
+    pattern: '(?<![A-Za-z0-9])(?:Bearer|Basic)\\s+(?!\\[REDACTED:|<REDACTED)([A-Za-z0-9._~+/=-]{12,4096})',
     secretGroup: 1,
   },
 ] as const
@@ -477,60 +483,6 @@ const BACKTRACK_SMOKE_PROBES: readonly string[] = [
   'ab'.repeat(16) + '!',
 ]
 
-function hasNestedQuantifier(pattern: string): boolean {
-  let depth = 0
-  const groupHasQuantifier: boolean[] = []
-  const groupHasAlternation: boolean[] = []
-  let inCharClass = false
-
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]
-    if (ch === '\\') {
-      i += 1
-      continue
-    }
-    if (inCharClass) {
-      if (ch === ']') inCharClass = false
-      continue
-    }
-    if (ch === '[') {
-      inCharClass = true
-      continue
-    }
-    if (ch === '(') {
-      depth += 1
-      groupHasQuantifier.push(false)
-      groupHasAlternation.push(false)
-      continue
-    }
-    if (ch === ')') {
-      const innerQuantified = groupHasQuantifier.pop() ?? false
-      const innerAlternated = groupHasAlternation.pop() ?? false
-      depth = Math.max(0, depth - 1)
-      const next = pattern[i + 1]
-      const outerQuantified = next === '+' || next === '*' || next === '{'
-      if ((innerQuantified || innerAlternated) && outerQuantified) return true
-      if (innerQuantified && groupHasQuantifier.length > 0) {
-        groupHasQuantifier[groupHasQuantifier.length - 1] = true
-      }
-      continue
-    }
-    if (ch === '|' && depth > 0) {
-      groupHasAlternation[groupHasAlternation.length - 1] = true
-      continue
-    }
-    if ((ch === '+' || ch === '*' || ch === '{' || ch === '?') && depth > 0) {
-      // Ignore non-greedy `?` directly following a quantifier (`+?`, `*?`, `}?`, `??`) or group-header `(?:`/`(?=`/`(?!`/`(?<`.
-      const prev = pattern[i - 1]
-      if (ch === '?' && (prev === '(' || prev === '+' || prev === '*' || prev === '}' || prev === '?')) {
-        continue
-      }
-      groupHasQuantifier[groupHasQuantifier.length - 1] = true
-    }
-  }
-  return false
-}
-
 export interface CustomPatternValidationResult {
   ok: boolean
   reason?: string
@@ -576,7 +528,8 @@ export function validateSafeRegexPattern(
     return { ok: false, reason: '无效正则表达式：' + (error instanceof Error ? error.message : String(error)) }
   }
   const startedAt = performance.now()
-  for (const sample of [...SMOKE_CORPUS, ...BACKTRACK_SMOKE_PROBES]) {
+  const probes = [...SMOKE_CORPUS, ...BACKTRACK_SMOKE_PROBES, ...buildDynamicBacktrackProbes(pattern)]
+  for (const sample of probes) {
     compiled.lastIndex = 0
     compiled.test(sample)
     if (performance.now() - startedAt > 50) {
@@ -975,6 +928,40 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
       }
     },
   }
+}
+
+export interface CrossChunkDlpBoundaryMatch {
+  readonly match: DlpMatch
+  readonly currentEnd: number
+}
+
+const CROSS_CHUNK_CURRENT_PREFIX_CHARS = 16_384
+
+/**
+ * Scans the concatenation of a prior chunk's tail and the prefix of the current chunk,
+ * returning only matches that strictly span the boundary between the two chunks.
+ */
+export function scanCrossChunkBoundary(
+  engine: CompiledDlpEngine,
+  prevTail: string,
+  currentText: string,
+  options: DlpScanOptions,
+): { readonly matches: CrossChunkDlpBoundaryMatch[]; readonly timedOut: boolean } {
+  if (prevTail.length === 0 || currentText.length === 0) {
+    return { matches: [], timedOut: false }
+  }
+  const head = currentText.length > CROSS_CHUNK_CURRENT_PREFIX_CHARS
+    ? currentText.slice(0, CROSS_CHUNK_CURRENT_PREFIX_CHARS)
+    : currentText
+  const boundaryIdx = prevTail.length
+  const scan = engine.scanText(prevTail + head, options)
+  const matches: CrossChunkDlpBoundaryMatch[] = []
+  for (const match of scan.matches) {
+    if (match.secretStart < boundaryIdx && match.secretEnd > boundaryIdx) {
+      matches.push({ match, currentEnd: Math.min(currentText.length, match.secretEnd - boundaryIdx) })
+    }
+  }
+  return { matches, timedOut: scan.timedOut }
 }
 
 const MCP_SECRET_KEY_RE = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|BEARER|COOKIE|SESSION/i

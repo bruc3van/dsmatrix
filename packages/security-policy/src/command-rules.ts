@@ -7,12 +7,14 @@ import type {
   RuleEffect,
 } from './catalog.ts'
 import {
+  decodeAnsiCSingleQuoted,
   extractEmbeddedScripts,
   extractFindPlans,
   extractPipeTargetCandidates,
   extractXargsPlan,
   inspectInlineScript,
   isPassthroughPipeFilter,
+  isPythonCommandName,
 } from './command-inline.ts'
 import { validateSafeRegexPattern } from './dlp.ts'
 import { buildBuiltinFileRules, evaluateFileAccess, type FileEvaluationContext } from './file-rules.ts'
@@ -339,6 +341,17 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
       continue
     }
 
+    // ANSI-C `$'...'` and Bash locale `$"..."` quoting must decode before command/path classification.
+    if (ch === '$' && next === "'") {
+      hasToken = true
+      hadQuotes = true
+      const decoded = decodeAnsiCSingleQuoted(command, i + 2)
+      curValue += decoded.value
+      if (decoded.unterminated) segUnterminatedQuote = true
+      i = decoded.endIndex
+      continue
+    }
+
     if (ch === "'") {
       hasToken = true
       hadQuotes = true
@@ -352,11 +365,11 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
       continue
     }
 
-    if (ch === '"') {
+    if (ch === '"' || (ch === '$' && next === '"')) {
       hasToken = true
       hadQuotes = true
       hasNonSingle = true
-      i += 1
+      i += ch === '$' ? 2 : 1
       while (i < command.length && command[i] !== '"') {
         const inner = command.charAt(i)
         const nextInner = command[i + 1]
@@ -380,7 +393,10 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
         if (inner === '`') {
           i += 1
           const btStart = i
-          while (i < command.length && command[i] !== '`') i += 1
+          while (i < command.length && command[i] !== '`') {
+            if (command[i] === '\\' && i + 1 < command.length) { i += 2; continue }
+            i += 1
+          }
           const btContent = command.slice(btStart, i)
           hasSubstitution = true
           substitutions.push(btContent)
@@ -440,7 +456,10 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
       hasSubstitution = true
       i += 1
       const btStart = i
-      while (i < command.length && command[i] !== '`') i += 1
+      while (i < command.length && command[i] !== '`') {
+        if (command[i] === '\\' && i + 1 < command.length) { i += 2; continue }
+        i += 1
+      }
       const btContent = command.slice(btStart, i)
       substitutions.push(btContent)
       curValue += `\`${btContent}\``
@@ -548,12 +567,18 @@ interface LeadingCommandInfo {
   args: ShellToken[]
   wrappers: string[]
   embeddedCommands: string[]
+  chdir?: string
+}
+
+function quoteForEmbedded(value: string): string {
+  return value === '' || /[\s"'\\$`|;&<>()]/u.test(value) ? `'${value.replace(/'/gu, "'\\''")}'` : value
 }
 
 export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCommandInfo {
   let idx = 0
   const wrappers: string[] = []
   const embeddedCommands: string[] = []
+  let chdir: string | undefined
 
   while (idx < tokens.length) {
     while (idx < tokens.length) {
@@ -564,40 +589,34 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
     const firstToken = tokens[idx]
     if (firstToken === undefined) {
       const lastWrapper = wrappers[wrappers.length - 1] ?? ''
-      return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands }
+      return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands, ...(chdir !== undefined ? { chdir } : {}) }
     }
     const first = normalizeCmdName(firstToken.value)
     if (first === 'env') {
       wrappers.push(first)
       idx += 1
+      let pendingSplit: string | undefined
       while (idx < tokens.length) {
         const current = tokens[idx]
         if (current === undefined) break
         const val = current.value
-        if (val === '--') {
-          idx += 1
-          break
-        }
-        if (val === '-S' || val === '--split-string') {
-          const splitArg = tokens[idx + 1]?.value
-          if (splitArg !== undefined) embeddedCommands.push(splitArg)
-          idx += 2
+        if (val === '--') { idx += 1; break }
+        if (val === '-C' || val === '--chdir') { const d = tokens[idx + 1]?.value; if (d) chdir = d; idx += 2; continue }
+        if (val.startsWith('--chdir=')) { const d = val.slice('--chdir='.length); if (d !== '') chdir = d; idx += 1; continue }
+        const shortS = /^-[a-zA-Z]*S([\s\S]*)$/u.exec(val)
+        if (val === '-S' || val === '--split-string' || val.startsWith('--split-string=') || shortS !== null) {
+          if (val.startsWith('--split-string=')) { pendingSplit = val.slice('--split-string='.length); idx += 1 }
+          else if (shortS !== null && shortS[1] !== undefined && shortS[1] !== '') { pendingSplit = shortS[1]; idx += 1 }
+          else { pendingSplit = tokens[idx + 1]?.value; idx += 2 }
           continue
         }
-        if (val.startsWith('--split-string=')) {
-          embeddedCommands.push(val.slice('--split-string='.length))
-          idx += 1
-          continue
-        }
-        if (ENV_VALUE_FLAGS.has(val)) {
-          idx += 2
-          continue
-        }
-        if (val.startsWith('-') || isEnvAssignment(val)) {
-          idx += 1
-          continue
-        }
+        if (ENV_VALUE_FLAGS.has(val)) { idx += 2; continue }
+        if (val.startsWith('-') || isEnvAssignment(val)) { idx += 1; continue }
         break
+      }
+      if (pendingSplit !== undefined) {
+        const trailing = tokens.slice(idx).map(t => quoteForEmbedded(t.value))
+        embeddedCommands.push(trailing.length > 0 ? `${pendingSplit} ${trailing.join(' ')}` : pendingSplit)
       }
       continue
     }
@@ -605,16 +624,10 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
       wrappers.push(first)
       idx += 1
       while (idx < tokens.length) {
-        const current = tokens[idx]
-        if (current === undefined) break
-        if (current.value === '--') {
-          idx += 1
-          break
-        }
-        if (current.value.startsWith('-')) {
-          idx += 1
-          continue
-        }
+        const val = tokens[idx]?.value
+        if (val === undefined) break
+        if (val === '--') { idx += 1; break }
+        if (val.startsWith('-')) { idx += 1; continue }
         break
       }
       continue
@@ -623,20 +636,11 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
       wrappers.push(first)
       idx += 1
       while (idx < tokens.length) {
-        const current = tokens[idx]
-        if (current === undefined) break
-        if (current.value === '--') {
-          idx += 1
-          break
-        }
-        if (current.value === '-a') {
-          idx += 2
-          continue
-        }
-        if (current.value.startsWith('-')) {
-          idx += 1
-          continue
-        }
+        const val = tokens[idx]?.value
+        if (val === undefined) break
+        if (val === '--') { idx += 1; break }
+        if (val === '-a') { idx += 2; continue }
+        if (val.startsWith('-')) { idx += 1; continue }
         break
       }
       continue
@@ -646,27 +650,12 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
       idx += 1
       let sawDuration = false
       while (idx < tokens.length) {
-        const current = tokens[idx]
-        if (current === undefined) break
-        const val = current.value
-        if (val === '--') {
-          idx += 1
-          if (!sawDuration) idx += 1
-          break
-        }
-        if (val === '-s' || val === '--signal' || val === '-k' || val === '--kill-after') {
-          idx += 2
-          continue
-        }
-        if (val.startsWith('-')) {
-          idx += 1
-          continue
-        }
-        if (!sawDuration) {
-          sawDuration = true
-          idx += 1
-          continue
-        }
+        const val = tokens[idx]?.value
+        if (val === undefined) break
+        if (val === '--') { idx += 1; if (!sawDuration) idx += 1; break }
+        if (val === '-s' || val === '--signal' || val === '-k' || val === '--kill-after') { idx += 2; continue }
+        if (val.startsWith('-')) { idx += 1; continue }
+        if (!sawDuration) { sawDuration = true; idx += 1; continue }
         break
       }
       continue
@@ -675,25 +664,15 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
       wrappers.push(first)
       idx += 1
       while (idx < tokens.length) {
-        const current = tokens[idx]
-        if (current === undefined) break
-        const val = current.value
-        if (val === '--') {
-          idx += 1
-          break
-        }
+        const val = tokens[idx]?.value
+        if (val === undefined) break
+        if (val === '--') { idx += 1; break }
         if (
           (first === 'nice' && (val === '-n' || val === '--adjustment'))
           || (first === 'ionice' && (val === '-c' || val === '--class' || val === '-n' || val === '--classdata' || val === '-p' || val === '--pid'))
           || (first === 'stdbuf' && (val === '-i' || val === '-o' || val === '-e' || val === '--input' || val === '--output' || val === '--error'))
-        ) {
-          idx += 2
-          continue
-        }
-        if (val.startsWith('-')) {
-          idx += 1
-          continue
-        }
+        ) { idx += 2; continue }
+        if (val.startsWith('-')) { idx += 1; continue }
         break
       }
       continue
@@ -702,21 +681,13 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
       wrappers.push(first)
       idx += 1
       while (idx < tokens.length) {
-        const current = tokens[idx]
-        if (current === undefined) break
-        const val = current.value
-        if (val === '--') {
-          idx += 1
-          break
-        }
-        if (SUDO_VALUE_FLAGS.has(val)) {
-          idx += 2
-          continue
-        }
-        if (val.startsWith('-') || isEnvAssignment(val)) {
-          idx += 1
-          continue
-        }
+        const val = tokens[idx]?.value
+        if (val === undefined) break
+        if (val === '--') { idx += 1; break }
+        if (val === '-D' || val === '--chdir') { const d = tokens[idx + 1]?.value; if (d) chdir = d; idx += 2; continue }
+        if (val.startsWith('--chdir=')) { const d = val.slice('--chdir='.length); if (d !== '') chdir = d; idx += 1; continue }
+        if (SUDO_VALUE_FLAGS.has(val)) { idx += 2; continue }
+        if (val.startsWith('-') || isEnvAssignment(val)) { idx += 1; continue }
         break
       }
       continue
@@ -727,11 +698,12 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
       args: tokens.slice(idx + 1),
       wrappers,
       embeddedCommands,
+      ...(chdir !== undefined ? { chdir } : {}),
     }
   }
 
   const lastWrapper = wrappers[wrappers.length - 1] ?? ''
-  return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands }
+  return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands, ...(chdir !== undefined ? { chdir } : {}) }
 }
 
 function isNonExecutingLiteralSlot(cmd: string, args: readonly ShellToken[], argIndex: number): boolean {
@@ -988,7 +960,19 @@ function evaluateSingleLevel(
   for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
     const seg = segments[sIdx]
     if (seg === undefined) continue
-    const { cmd, args, wrappers, embeddedCommands } = extractLeadingCommand(seg.tokens)
+    const { cmd, args, wrappers, embeddedCommands, chdir } = extractLeadingCommand(seg.tokens)
+    let segmentCwd = currentCwd
+    if (chdir !== undefined) {
+      const chdirRes = evaluateCommandCredentialPath(chdir, 'read', config, fileRules, fileContext, currentCwd, seg.raw)
+      if (chdirRes !== undefined) worst = stricterResult(worst, chdirRes)
+      const resolvedChdir = resolvePathWithNonExistentTail(chdir, currentCwd, {
+        platform,
+        homeDir: fileContext.homeDir,
+        clientHome: fileContext.clientHome,
+      })
+      if (resolvedChdir.ok) segmentCwd = resolvedChdir.resolved
+    }
+    const isInterpreter = SHELL_INTERPRETERS.has(cmd) || isPythonCommandName(cmd)
 
     // 1. Recurse into any command substitutions $(...) / `...` / <(...) including redirection targets
     const allSubstitutions: string[] = [
@@ -996,22 +980,22 @@ function evaluateSingleLevel(
       ...seg.redirectionSubstitutions,
     ]
     for (const sub of allSubstitutions) {
-      const subResult = evaluateSingleLevel(sub, config, fileRules, fileContext, depth + 1, currentCwd)
+      const subResult = evaluateSingleLevel(sub, config, fileRules, fileContext, depth + 1, segmentCwd)
       if (subResult !== undefined) worst = stricterResult(worst, subResult)
       if (
-        SHELL_INTERPRETERS.has(cmd)
+        isInterpreter
         && /^\s*(?:curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b/iu.test(sub)
       ) {
         worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, seg.raw))
       }
     }
     for (const embedded of embeddedCommands) {
-      const nested = evaluateSingleLevel(embedded, config, fileRules, fileContext, depth + 1, currentCwd)
+      const nested = evaluateSingleLevel(embedded, config, fileRules, fileContext, depth + 1, segmentCwd)
       if (nested !== undefined) worst = stricterResult(worst, nested)
     }
-    if (seg.hereStrings !== undefined && SHELL_INTERPRETERS.has(cmd)) {
+    if (seg.hereStrings !== undefined && isInterpreter) {
       for (const hereStr of seg.hereStrings) {
-        const nested = evaluateSingleLevel(hereStr, config, fileRules, fileContext, depth + 1, currentCwd)
+        const nested = evaluateSingleLevel(hereStr, config, fileRules, fileContext, depth + 1, segmentCwd)
         if (nested !== undefined) worst = stricterResult(worst, nested)
       }
     }
@@ -1019,7 +1003,7 @@ function evaluateSingleLevel(
       for (const line of seg.raw.split('\n').slice(1)) {
         const trimmedLine = line.trim()
         if (trimmedLine === '') continue
-        const nested = evaluateSingleLevel(trimmedLine, config, fileRules, fileContext, depth + 1, currentCwd)
+        const nested = evaluateSingleLevel(trimmedLine, config, fileRules, fileContext, depth + 1, segmentCwd)
         if (nested !== undefined) worst = stricterResult(worst, nested)
       }
     }
@@ -1055,10 +1039,10 @@ function evaluateSingleLevel(
 
     const incomingPipeTargets = pipeInputTargets
     // 3. Multi-stage pipe-to-interpreter detection: `curl ... | cat | sh/bash/iex/...` and `base64 -d | ... | sh`
-    if (pipeHasRemoteFetcher && SHELL_INTERPRETERS.has(cmd)) {
+    if (pipeHasRemoteFetcher && isInterpreter) {
       worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, `${pipeOriginRaw} | ${seg.raw}`))
     }
-    if (pipeHasBase64Decode && SHELL_INTERPRETERS.has(cmd)) {
+    if (pipeHasBase64Decode && isInterpreter) {
       worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, `${pipeOriginRaw} | ${seg.raw}`))
     }
     if (seg.operatorAfter === '|') {
@@ -1089,46 +1073,46 @@ function evaluateSingleLevel(
           worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
         }
         for (const subCmd of xargsPlan.commands) {
-          const nested = evaluateSingleLevel(subCmd, config, fileRules, fileContext, depth + 1, currentCwd)
+          const nested = evaluateSingleLevel(subCmd, config, fileRules, fileContext, depth + 1, segmentCwd)
           if (nested !== undefined) worst = stricterResult(worst, nested)
         }
       }
     } else if (cmd === 'find') {
       const findPlan = extractFindPlans(args)
       if (findPlan.hasDelete) {
-        if (findPlan.searchRoots.some(r => isDangerousRmTarget(r, currentCwd, fileContext))) {
+        if (findPlan.searchRoots.some(r => isDangerousRmTarget(r, segmentCwd, fileContext))) {
           worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
         }
         for (const root of findPlan.searchRoots) {
-          const delRes = evaluateCommandCredentialPath(root, 'delete', config, fileRules, fileContext, currentCwd, seg.raw)
+          const delRes = evaluateCommandCredentialPath(root, 'delete', config, fileRules, fileContext, segmentCwd, seg.raw)
           if (delRes !== undefined) worst = stricterResult(worst, delRes)
         }
       }
       for (const execCmd of findPlan.execCommands) {
-        const nested = evaluateSingleLevel(execCmd, config, fileRules, fileContext, depth + 1, currentCwd)
+        const nested = evaluateSingleLevel(execCmd, config, fileRules, fileContext, depth + 1, segmentCwd)
         if (nested !== undefined) worst = stricterResult(worst, nested)
       }
     }
-    const inlineLang = cmd === 'python' || cmd === 'python3' ? 'python' : cmd === 'node' ? 'node' : undefined
+    const inlineLang = isPythonCommandName(cmd) ? 'python' : cmd === 'node' ? 'node' : undefined
     for (const script of extractEmbeddedScripts(cmd, args)) {
-      const nested = evaluateSingleLevel(script, config, fileRules, fileContext, depth + 1, currentCwd)
+      const nested = evaluateSingleLevel(script, config, fileRules, fileContext, depth + 1, segmentCwd)
       if (nested !== undefined) worst = stricterResult(worst, nested)
       if (inlineLang !== undefined) {
         const inspected = inspectInlineScript(inlineLang, script)
         for (const subShell of inspected.embeddedShellCommands) {
-          const subRes = evaluateSingleLevel(subShell, config, fileRules, fileContext, depth + 1, currentCwd)
+          const subRes = evaluateSingleLevel(subShell, config, fileRules, fileContext, depth + 1, segmentCwd)
           if (subRes !== undefined) worst = stricterResult(worst, subRes)
         }
         for (const target of inspected.destructiveFsTargets) {
-          if (isDangerousRmTarget(target, currentCwd, fileContext)) {
+          if (isDangerousRmTarget(target, segmentCwd, fileContext)) {
             worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
           }
-          const delRes = evaluateCommandCredentialPath(target, 'delete', config, fileRules, fileContext, currentCwd, seg.raw)
+          const delRes = evaluateCommandCredentialPath(target, 'delete', config, fileRules, fileContext, segmentCwd, seg.raw)
           if (delRes !== undefined) worst = stricterResult(worst, delRes)
         }
         for (const fileTarget of inspected.fileTargets) {
           for (const action of fileTarget.actions) {
-            const credRes = evaluateCommandCredentialPath(fileTarget.path, action, config, fileRules, fileContext, currentCwd, seg.raw)
+            const credRes = evaluateCommandCredentialPath(fileTarget.path, action, config, fileRules, fileContext, segmentCwd, seg.raw)
             if (credRes !== undefined) worst = stricterResult(worst, credRes)
           }
         }
@@ -1140,7 +1124,7 @@ function evaluateSingleLevel(
       const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a.value) || /^--?recurse$/iu.test(a.value) || /^--recursive$/iu.test(a.value))
       if (recursive) {
         const targets = args.filter(a => !a.value.startsWith('-'))
-        if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
+        if (targets.some(t => isDangerousRmTarget(t.value, segmentCwd, fileContext))) {
           worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
         }
       }
@@ -1150,7 +1134,7 @@ function evaluateSingleLevel(
       const force = args.some(a => /^-(?:force|f)$/iu.test(a.value) || /^\/q$/iu.test(a.value))
       if (recursive && force) {
         const targets = args.filter(a => !a.value.startsWith('-') && !(isCmdBuiltin && platform === 'win32' && CMD_DELETE_SWITCH_RE.test(a.value)))
-        if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
+        if (targets.some(t => isDangerousRmTarget(t.value, segmentCwd, fileContext))) {
           worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
         }
       }
@@ -1259,7 +1243,7 @@ function evaluateSingleLevel(
         || candidate.startsWith('<clientHome>')
       if (!looksLikePath) continue
       for (const action of actions) {
-        const credDecision = evaluateCommandCredentialPath(candidate, action, config, fileRules, fileContext, currentCwd, seg.raw)
+        const credDecision = evaluateCommandCredentialPath(candidate, action, config, fileRules, fileContext, segmentCwd, seg.raw)
         if (credDecision !== undefined) {
           worst = stricterResult(worst, credDecision)
         }
@@ -1269,7 +1253,7 @@ function evaluateSingleLevel(
       const idx = args.findIndex(a => a.value === '-i')
       const keyArg = args[idx + 1]?.value
       if (keyArg !== undefined) {
-        const credDecision = evaluateCommandCredentialPath(keyArg, 'read', config, fileRules, fileContext, currentCwd, seg.raw)
+        const credDecision = evaluateCommandCredentialPath(keyArg, 'read', config, fileRules, fileContext, segmentCwd, seg.raw)
         if (credDecision !== undefined) {
           worst = stricterResult(worst, credDecision)
         }

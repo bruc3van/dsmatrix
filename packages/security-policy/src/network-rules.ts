@@ -90,6 +90,12 @@ export function isValidCidr(cidr: string): boolean {
   return false
 }
 
+function stripIpv6Zone(rawIp: string): string {
+  const bare = rawIp.trim().replace(/^\[|\]$/gu, '')
+  const zoneIdx = bare.indexOf('%')
+  return zoneIdx >= 0 ? bare.slice(0, zoneIdx) : bare
+}
+
 export function matchCidr(rawIp: string, cidr: string): boolean {
   const slash = cidr.indexOf('/')
   if (slash <= 0 || slash !== cidr.lastIndexOf('/')) return false
@@ -99,7 +105,7 @@ export function matchCidr(rawIp: string, cidr: string): boolean {
   const prefixLen = Number(prefixRaw)
   if (!Number.isInteger(prefixLen)) return false
 
-  const bareIp = rawIp.trim().replace(/^\[|\]$/gu, '')
+  const bareIp = stripIpv6Zone(rawIp)
   const ipVer = isIP(bareIp)
   const netVer = isIP(netPart)
   if (ipVer === 4 && netVer === 4) {
@@ -119,7 +125,11 @@ export function matchCidr(rawIp: string, cidr: string): boolean {
   return false
 }
 
-function unwrapEmbeddedIpv4(val: bigint): string | undefined {
+function formatIpv4FromUint32(v4: number): string {
+  return `${String((v4 >>> 24) & 0xff)}.${String((v4 >>> 16) & 0xff)}.${String((v4 >>> 8) & 0xff)}.${String(v4 & 0xff)}`
+}
+
+function unwrapEmbeddedIpv4(val: bigint, includeTransitionPrefixes = false): string | undefined {
   // Unwrap IPv4-mapped (::ffff:0:0/96), NAT64 well-known (64:ff9b::/96), IPv4-translated (::ffff:0:0:0/96),
   // and deprecated IPv4-compatible (::/96, excluding :: and ::1).
   if (val === 0n || val === 1n) return undefined
@@ -129,14 +139,26 @@ function unwrapEmbeddedIpv4(val: bigint): string | undefined {
     || ipv6InCidr(val, '::ffff:0:0:0', 96)
     || (val >> 32n) === 0n
   ) {
-    const v4 = Number(val & 0xffffffffn)
-    return `${String((v4 >>> 24) & 0xff)}.${String((v4 >>> 16) & 0xff)}.${String((v4 >>> 8) & 0xff)}.${String(v4 & 0xff)}`
+    return formatIpv4FromUint32(Number(val & 0xffffffffn))
+  }
+  if (!includeTransitionPrefixes) return undefined
+  // RFC 8215 NAT64 local-use (64:ff9b:1::/48)
+  if (ipv6InCidr(val, '64:ff9b:1::', 48)) {
+    return formatIpv4FromUint32(Number(val & 0xffffffffn))
+  }
+  // 6to4 (2002::/16): embedded IPv4 in bits 16..47
+  if (ipv6InCidr(val, '2002::', 16)) {
+    return formatIpv4FromUint32(Number((val >> 80n) & 0xffffffffn))
+  }
+  // Teredo (2001:0000::/32): obfuscated IPv4 stored bitwise-inverted in lowest 32 bits
+  if (ipv6InCidr(val, '2001::', 32)) {
+    return formatIpv4FromUint32((Number(val & 0xffffffffn) ^ 0xffffffff) >>> 0)
   }
   return undefined
 }
 
 export function classifyIpAddress(rawIp: string): NetworkAddressClass | undefined {
-  const bare = rawIp.trim().replace(/^\[|\]$/gu, '')
+  const bare = stripIpv6Zone(rawIp)
   const ver = isIP(bare)
   if (ver === 4) {
     const num = parseIpv4(bare)
@@ -228,20 +250,30 @@ export function matchHostnamePattern(hostname: string, pattern: string): boolean
 
 export const DEFAULT_INTRANET_SUFFIXES = ['.local', '.internal', '.corp', '.lan', '.intranet'] as const
 export const CLOUD_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog'])
-export const CLOUD_METADATA_IPS = new Set(['100.100.100.200', 'fd00:ec2::254'])
+export const CLOUD_METADATA_IPS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  '169.254.170.23',
+  '100.100.100.200',
+  'fd00:ec2::254',
+])
 export const DEFAULT_BROWSER_POOL_PORTS = new Set<number>([80, 443])
 
 export function isCloudMetadataTarget(hostname: string, addressClass: NetworkAddressClass | undefined): boolean {
   if (addressClass === 'link-local') return true
-  if (CLOUD_METADATA_HOSTS.has(hostname)) return true
-  if (CLOUD_METADATA_IPS.has(hostname)) return true
-  if (isIP(hostname) === 6) {
-    const val = expandIpv6(hostname)
+  const bare = stripIpv6Zone(hostname).toLowerCase()
+  if (CLOUD_METADATA_HOSTS.has(bare)) return true
+  if (CLOUD_METADATA_IPS.has(bare)) return true
+  if (isIP(bare) === 6) {
+    const val = expandIpv6(bare)
     if (val !== undefined) {
       const awsImds = expandIpv6('fd00:ec2::254')
       if (awsImds !== undefined && val === awsImds) return true
-      const embedded = unwrapEmbeddedIpv4(val)
-      if (embedded !== undefined && CLOUD_METADATA_IPS.has(embedded)) return true
+      const embedded = unwrapEmbeddedIpv4(val, true)
+      if (embedded !== undefined) {
+        if (CLOUD_METADATA_IPS.has(embedded)) return true
+        if (classifyIpAddress(embedded) === 'link-local') return true
+      }
     }
   }
   return false
