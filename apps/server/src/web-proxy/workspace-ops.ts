@@ -66,15 +66,17 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
       const now = Date.now()
       for (const tunnel of vncTunnels) {
         if (!activeTunnels.has(tunnel)) continue
-        const person = await store.user(tunnel.userId).catch(() => undefined)
-        if (
-          person === undefined
-          || person.status !== 'active'
-          || person.role === 'auditor'
-          || person.role === 'secadmin'
-        ) {
-          destroyTunnel(tunnel)
-          continue
+        if (!(tunnel.authKind === 'admin' && tunnel.userId === 'bootstrap')) {
+          const person = await store.user(tunnel.userId).catch(() => undefined)
+          if (
+            person === undefined
+            || person.status !== 'active'
+            || person.role === 'auditor'
+            || person.role === 'secadmin'
+          ) {
+            destroyTunnel(tunnel)
+            continue
+          }
         }
         if (tunnel.approvalId !== undefined && deps.approvalStore !== undefined) {
           const apr = await deps.approvalStore.getApprovalRow(tunnel.approvalId).catch(() => undefined)

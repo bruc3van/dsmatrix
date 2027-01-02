@@ -95,9 +95,26 @@ function sanitizePromptMime(raw: string): string {
   return out.trim().slice(0, 120) || 'application/octet-stream'
 }
 
+function unlinkSymlinkSafe(entryPath: string): void {
+  try {
+    unlinkSync(entryPath)
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'ERR_FS_EISDIR')) {
+      rmdirSync(entryPath)
+      return
+    }
+    throw err
+  }
+}
+
 function removeDirSymlinkSafe(dirPath: string): void {
   const st = lstatSync(dirPath)
-  if (st.isSymbolicLink() || !st.isDirectory()) {
+  if (st.isSymbolicLink()) {
+    unlinkSymlinkSafe(dirPath)
+    return
+  }
+  if (!st.isDirectory()) {
     unlinkSync(dirPath)
     return
   }
@@ -106,7 +123,7 @@ function removeDirSymlinkSafe(dirPath: string): void {
     if (!isPathInsideRoot(childPath, dirPath)) continue
     const childSt = lstatSync(childPath)
     if (childSt.isSymbolicLink()) {
-      unlinkSync(childPath)
+      unlinkSymlinkSafe(childPath)
     } else if (childSt.isDirectory()) {
       removeDirSymlinkSafe(childPath)
     } else {

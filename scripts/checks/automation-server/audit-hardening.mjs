@@ -81,12 +81,23 @@ export function registerAutomationAuditHardeningTests({ reqJson }) {
         mkdirSync(join(artifactsDir, shard2), { recursive: true })
         const outsideTarget = join(outsideDir, 'target-2')
         writeFileSync(outsideTarget, payload2)
-        symlinkSync(outsideTarget, join(artifactsDir, shard2, sha2))
-        await assert.rejects(
-          () => putArtifactBlobFromBuffer(db, tenantId, artifactsDir, payload2),
-          (err) => err?.status === 409 && err?.code === 'artifact_blob_symlink_rejected',
-          'putArtifactBlobFromBuffer must reject existing symlink at final blob path',
-        )
+        let fileSymlinkCreated = false
+        try {
+          symlinkSync(outsideTarget, join(artifactsDir, shard2, sha2))
+          fileSymlinkCreated = true
+        } catch (symlinkErr) {
+          const code = typeof symlinkErr === 'object' && symlinkErr !== null && 'code' in symlinkErr ? symlinkErr.code : undefined
+          if (!(process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'))) {
+            throw symlinkErr
+          }
+        }
+        if (fileSymlinkCreated) {
+          await assert.rejects(
+            () => putArtifactBlobFromBuffer(db, tenantId, artifactsDir, payload2),
+            (err) => err?.status === 409 && err?.code === 'artifact_blob_symlink_rejected',
+            'putArtifactBlobFromBuffer must reject existing symlink at final blob path',
+          )
+        }
       }
     } finally {
       await app?.close().catch(() => undefined)

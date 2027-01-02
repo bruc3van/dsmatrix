@@ -452,6 +452,7 @@ export function registerWebPlatformAuditHardeningTests() {
     let app
     let rfb
     let vncBridge
+    let svcVncBridge
     const capturedHttpHeaders = []
     const capturedUpgradeHeaders = []
     const orchStopCalls = []
@@ -664,28 +665,88 @@ export function registerWebPlatformAuditHardeningTests() {
       ])
       assert.equal(closedOnAuditor, true, 'active noVNC tunnel must be forcibly torn down when role becomes auditor')
 
-      // Restore role to member, open a second VNC tunnel, then expire the approval and verify sweep tears it down.
+      // Restore role to member before creating service account; verify bootstrap admin is denied human personal takeover
+      // (403 privacy isolation), while bootstrap admin takeover of a service account survives sweep while pending and closes on expiry.
       await db.run("UPDATE users SET role = 'member' WHERE tenant_id = $1 AND id = $2", [tenantId, member.id])
+      const makeAdminVncUpgradeReq = (targetDevId, targetAprId) => [
+        `GET /v1/computer-nodes/${targetDevId}/vnc?approvalId=${encodeURIComponent(targetAprId)} HTTP/1.1`,
+        `Host: 127.0.0.1:${String(port)}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+        'Sec-WebSocket-Version: 13',
+        `Cookie: ${adminCookie}`,
+        '',
+        '',
+      ].join('\r\n')
+      const adminPersonalDeny = await rawHttpExchange('127.0.0.1', port, makeAdminVncUpgradeReq(deviceId, apr.id))
+      assert.match(adminPersonalDeny, /^HTTP\/1\.1 403 /u, 'bootstrap admin must be denied human personal VNC takeover')
+
+      const svc = await app.store.createServiceAccount({ name: 'VncAuditSvc', ownerUserId: member.id })
+      const svcDeviceId = 'dev_proxy_audit_svc'
+      await db.run(
+        "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, device_kind, remote_dispatch_enabled, status, created_at, last_seen_at) VALUES ($1, $2, $3, $4, 'linux', 'x64', 'vd-svc', 'web_managed', 1, 'active', $5, $5)",
+        [svcDeviceId, tenantId, svc.id, devKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), now],
+      )
+      const svcWs = await app.webWorkspaceStore.getOrCreateWorkspace(svc.id, { diskQuotaBytes: 1e9, memoryLimitBytes: 1e9 }, now)
+      svcVncBridge = await startAuthenticatedVncBridge({
+        bindHost: '127.0.0.1',
+        port: 0,
+        ticketSecret: deriveWorkspaceTicketSecret(SERVER_SECRET, svcWs.id),
+        expectedTenantId: tenantId,
+        expectedWorkspaceId: svcWs.id,
+        vncHost: '127.0.0.1',
+        vncPort: rfb.port,
+        getVncPassword: () => vncPassword,
+      })
+      await app.webWorkspaceStore.updateWorkspace(svcWs.id, {
+        deviceId: svcDeviceId,
+        workspaceKind: 'virtual_desktop',
+        status: 'running',
+        containerId: 'cid_ws_audit_svc',
+        internalEndpoint: upstreamAppUrl,
+        vncInternalEndpoint: `http://127.0.0.1:${String(svcVncBridge.port)}`,
+        startedAt: now,
+        lastActiveAt: now,
+      }, now)
+      const svcApr = await app.approvalStore.createApproval(svc.id, {
+        deviceId: svcDeviceId,
+        kind: 'desktop_takeover',
+        toolName: 'request_human_takeover',
+        reason: 'service account takeover',
+        timeoutSeconds: 120,
+      })
+      // Unassigned service-account approval allows bootstrap system admin takeover.
+      await db.run('UPDATE approval_requests SET approver_user_id = NULL WHERE tenant_id = $1 AND id = $2', [tenantId, svcApr.id])
+      const adminVncConn = await openRawWsAndWaitClose('127.0.0.1', port, makeAdminVncUpgradeReq(svcDeviceId, svcApr.id))
+      assert.match(adminVncConn.head, /^HTTP\/1\.1 101 /u, 'bootstrap admin must establish service-account noVNC tunnel')
+      let adminVncClosed = false
+      void adminVncConn.closedPromise.then(() => { adminVncClosed = true })
+      await app.webProxy.sweepExpiredAppSessions()
+      await new Promise((r) => setImmediate(r))
+      assert.equal(adminVncClosed, false, 'bootstrap admin VNC tunnel must survive sweep while approval is pending')
+
+      // Open a member VNC tunnel, then expire both approvals and verify sweep tears both down.
       const vncConn2 = await openRawWsAndWaitClose('127.0.0.1', port, makeVncUpgradeReq())
       assert.match(vncConn2.head, /^HTTP\/1\.1 101 /u)
       await db.run(
-        "UPDATE approval_requests SET status = 'expired', expires_at = $1 WHERE tenant_id = $2 AND id = $3",
-        [Date.now() - 1_000, tenantId, apr.id],
+        "UPDATE approval_requests SET status = 'expired', expires_at = $1 WHERE tenant_id = $2 AND id IN ($3, $4)",
+        [Date.now() - 1_000, tenantId, apr.id, svcApr.id],
       )
       await app.webProxy.sweepExpiredAppSessions()
       const closedOnExpire = await Promise.race([
-        vncConn2.closedPromise,
+        Promise.all([vncConn2.closedPromise, adminVncConn.closedPromise]).then(() => true),
         new Promise((r) => setTimeout(() => r(false), 1_500)),
       ])
-      assert.equal(closedOnExpire, true, 'active noVNC tunnel must be forcibly torn down when approval expires')
+      assert.equal(closedOnExpire, true, 'active member and bootstrap admin noVNC tunnels must be forcibly torn down when approval expires')
 
       // New VNC upgrade against an expired approval must be rejected immediately with 403.
       const expiredUpgradeHead = await rawHttpExchange('127.0.0.1', port, makeVncUpgradeReq())
       assert.match(expiredUpgradeHead, /^HTTP\/1\.1 403 /u, 'expired approval must fail VNC upgrade with 403')
 
       // 5. Pending escalation blocks concurrent wake and idle sleep, while POST /admin/api/workspaces serializes and clears pending escalation.
-      await app.webWorkspaceStore.updateWorkspace(ws.id, { pendingWorkspaceKind: 'virtual_desktop' })
-      await app.webProxy.sleepWorkspace(ws.id, { requireNoPendingEscalation: true })
+      const pendingWs = await app.webWorkspaceStore.updateWorkspace(ws.id, { pendingWorkspaceKind: 'virtual_desktop' })
+      await app.webProxy.sleepWorkspace(pendingWs, { requireNoPendingEscalation: true })
       assert.equal(orchStopCalls.length, 0, 'idle sleep must skip workspace with pending escalation')
       assert.equal((await app.webWorkspaceStore.getWorkspace(ws.id))?.status, 'running')
 
@@ -709,6 +770,7 @@ export function registerWebPlatformAuditHardeningTests() {
       assert.equal(updatedWs?.status, 'sleeping')
       assert.ok(orchStopCalls.length >= 1, 'POST /admin/api/workspaces tier switch must sleep running workspace inside lock')
     } finally {
+      await svcVncBridge?.close().catch(() => undefined)
       await vncBridge?.close().catch(() => undefined)
       rfb?.server.closeAllConnections?.()
       if (rfb !== undefined) await new Promise((ok) => rfb.server.close(ok))
