@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -277,8 +277,7 @@ export function registerRunnerAuditHardeningTests() {
     mkdirSync(runRoot, { recursive: true })
     mkdirSync(cacheDir, { recursive: true })
 
-    // Create a minimal executable Node script acting as `dshBin` that exercises the live run bridge HTTP API.
-    const fakeDsh = join(work, process.platform === 'win32' ? 'probe-dsh.cmd' : 'probe-dsh.mjs')
+    // Create a minimal Node script acting as `dshBin`; device-executor runs .mjs directly via process.execPath.
     const probeJs = join(work, 'probe-dsh-impl.mjs')
     writeFileSync(probeJs, [
       "import http from 'node:http'",
@@ -323,12 +322,6 @@ export function registerRunnerAuditHardeningTests() {
       "}",
       "process.exit(0)",
     ].join('\n'), 'utf8')
-    if (process.platform === 'win32') {
-      writeFileSync(fakeDsh, `@echo off\r\n"${process.execPath}" "${probeJs}" %*\r\n`, 'utf8')
-    } else {
-      writeFileSync(fakeDsh, `#!${process.execPath}\nimport './probe-dsh-impl.mjs'\n`, 'utf8')
-      chmodSync(fakeDsh, 0o755)
-    }
 
     const signingKey = generateKeyPairSync('ed25519')
     const desiredPayload = {
@@ -368,7 +361,7 @@ export function registerRunnerAuditHardeningTests() {
         workDir,
         runRoot,
         skillCacheDir: cacheDir,
-        dshBin: fakeDsh,
+        dshBin: probeJs,
         builtinPlugins: {
           workbench: join(ROOT_DIR, '.build', 'workbench-plugin', 'lib', 'index.js'),
           enterpriseHost: join(ROOT_DIR, '.build', 'enterprise-host-plugin', 'lib', 'index.js'),

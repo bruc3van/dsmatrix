@@ -565,8 +565,8 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     const matBeforeTamper = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')
     if (process.platform !== 'win32') {
       assert.equal(statSync(matBeforeTamper.localPath).mode & 0o222, 0, 'materialized on-demand cache file must be read-only (0o444)')
-      chmodSync(matBeforeTamper.localPath, 0o644)
     }
+    chmodSync(matBeforeTamper.localPath, 0o644)
     const tamperedSameSize = Buffer.alloc(largeBuf.length, 0x58)
     writeFileSync(matBeforeTamper.localPath, tamperedSameSize)
     const matAfterTamper = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')

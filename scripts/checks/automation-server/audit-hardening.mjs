@@ -180,7 +180,7 @@ export function registerAutomationAuditHardeningTests({ reqJson }) {
         runnerLabels: ['linux'],
         enabled: true,
         maxAttempts: 2,
-      })
+      }, 'bootstrap', undefined)
       const manualRun = await app.automationStore.enqueueRunForJob(leaseJob, 'manual', 'admin_test')
       const polled = await app.automationStore.pollNextRun(runner)
       assert.equal(polled?.runId, manualRun.id)
@@ -233,7 +233,7 @@ export function registerAutomationAuditHardeningTests({ reqJson }) {
         timeZone: 'UTC',
         runnerLabels: ['linux'],
         enabled: true,
-      })
+      }, 'bootstrap', undefined)
       const recurringJob = await app.automationStore.saveJob(undefined, {
         name: 'recurring-dedup-job',
         ownerUserId: svc.id,
@@ -243,7 +243,7 @@ export function registerAutomationAuditHardeningTests({ reqJson }) {
         timeZone: 'UTC',
         runnerLabels: ['linux'],
         enabled: true,
-      })
+      }, 'bootstrap', undefined)
       await db.run(
         'UPDATE scheduled_jobs SET next_run_at = $1 WHERE tenant_id = $2 AND id IN ($3, $4)',
         [baseNow - 1_000, tenantId, oneShotJob.id, recurringJob.id],

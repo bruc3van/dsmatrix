@@ -449,8 +449,9 @@ export async function runSecurityPolicyRegressions(mountToolsContext) {
     const termDisposer = applySecurityGuard(termCtx, {
       enterprise: true,
       clientHome: tamperHome,
-      security: { locked: true, commands: { enabled: true, profile: 'strict' } },
+      security: { ...structuredClone(SECURITY_PROFILE_PRESETS.strict), locked: true },
     }, { homeDir, pollIntervalMs: 50 })
+    await new Promise(r => setTimeout(r, 20))
     const termAgent = { session: { id: 'term-deny-test' }, workingDirectory: workspaceDir, cwd: workspaceDir, ctx: termCtx }
     const deniedFrag = await termCtx.tools.execute({
       calls: [{ callId: 'ts_deny_1', name: 'terminal_send', arguments: { sessionId: 's1', text: 'rm -rf /', submit: false } }],
