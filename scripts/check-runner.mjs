@@ -10,6 +10,7 @@ import { parseSectionArgs } from './lib/section-runner.mjs'
 import { registerCoreLifecycleTests } from './checks/runner/core-lifecycle.mjs'
 import { registerHostSessionAndExecutorTests } from './checks/runner/host-session-and-executor.mjs'
 import { registerReadinessAndHardeningTests } from './checks/runner/readiness-and-hardening.mjs'
+import { registerRunnerAuditHardeningTests } from './checks/runner/audit-hardening.mjs'
 import { registerRegressionsRc7Tests } from './checks/runner/regressions-rc7.mjs'
 import { registerRegressionsArtifactsTelemetryTests } from './checks/runner/regressions-artifacts-telemetry.mjs'
 import { registerRemoteUserQuestionsTests } from './checks/runner/remote-user-questions.mjs'
@@ -30,7 +31,10 @@ if (listSections) {
   describe('@dsmatrix/runner end-to-end integration', () => {
     if (sections.has('core-lifecycle')) registerCoreLifecycleTests()
     if (sections.has('host-session-and-executor')) registerHostSessionAndExecutorTests()
-    if (sections.has('readiness-and-hardening')) registerReadinessAndHardeningTests()
+    if (sections.has('readiness-and-hardening')) {
+      registerReadinessAndHardeningTests()
+      registerRunnerAuditHardeningTests()
+    }
     if (sections.has('regressions-rc7')) registerRegressionsRc7Tests()
     if (sections.has('regressions-artifacts-telemetry')) registerRegressionsArtifactsTelemetryTests()
     if (sections.has('remote-user-questions')) registerRemoteUserQuestionsTests()

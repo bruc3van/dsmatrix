@@ -9,7 +9,9 @@ import { cookies } from '../http.ts'
 import { createReadOnlyRfbClientFilter } from './rfb-filter.ts'
 import {
   deriveWorkspaceTicketSecret,
+  HOP_BY_HOP_HEADERS,
   MAX_UPGRADE_HEAD_BYTES,
+  parseConnectionNominatedHeaders,
   rewriteSetCookieForWorkspace,
   signUpstreamVncTicket,
   stripWorkspaceRequestCookies,
@@ -52,7 +54,16 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     const isHttps = pubUrl.protocol === 'https:'
     const externalHost = pubUrl.host.toLowerCase()
 
+    if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
+      writeRawHttpReject(clientSocket, 405, 'Method Not Allowed')
+      return
+    }
     if (String(req.headers['upgrade'] ?? '').toLowerCase() !== 'websocket') {
+      writeRawHttpReject(clientSocket, 400, 'Bad Request')
+      return
+    }
+    const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : ''
+    if (wsKey === '') {
       writeRawHttpReject(clientSocket, 400, 'Bad Request')
       return
     }
@@ -137,22 +148,36 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     const ticket = buildTicketFor(workspace.id, person, sessionId)
 
     const headerLines: string[] = [
-      `${(req.method ?? 'GET').toUpperCase()} ${upstreamTarget.pathname}${upstreamTarget.search} HTTP/1.1`,
+      `GET ${upstreamTarget.pathname}${upstreamTarget.search} HTTP/1.1`,
       `Host: ${externalHost}`,
+      'Upgrade: websocket',
+      'Connection: Upgrade',
     ]
+    const UPGRADE_STRIP_HEADERS = new Set([
+      ...HOP_BY_HOP_HEADERS,
+      ...parseConnectionNominatedHeaders(req.headers['connection']),
+      'host',
+      'content-length',
+      'expect',
+      WEB_TICKET_HEADER,
+      VNC_TICKET_HEADER,
+      'x-forwarded-proto',
+      'x-forwarded-prefix',
+      'x-forwarded-for',
+    ])
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue
       const lower = k.toLowerCase()
-      if (lower === 'host' || lower === WEB_TICKET_HEADER) continue
-      if (lower === 'x-forwarded-proto' || lower === 'x-forwarded-prefix' || lower === 'x-forwarded-for') continue
+      if (UPGRADE_STRIP_HEADERS.has(lower)) continue
+      if (/[\r\n]/u.test(k)) continue
       if (lower === 'cookie') {
         const cleaned = stripWorkspaceRequestCookies(v)
-        if (cleaned !== undefined) headerLines.push(`Cookie: ${cleaned}`)
+        if (cleaned !== undefined && !/[\r\n]/u.test(cleaned)) headerLines.push(`Cookie: ${cleaned}`)
         continue
       }
       const values = Array.isArray(v) ? v : [v]
       for (const item of values) {
-        headerLines.push(`${k}: ${item}`)
+        if (!/[\r\n]/u.test(item)) headerLines.push(`${k}: ${item}`)
       }
     }
     headerLines.push(`${WEB_TICKET_HEADER}: ${ticket}`)
@@ -325,8 +350,17 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
         clientSocket.destroy()
       }
     }
+    if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
+      rejectUpgrade(405, 'Method Not Allowed')
+      return
+    }
     const upgradeHeader = String(req.headers['upgrade'] ?? '').trim().toLowerCase()
     if (upgradeHeader !== 'websocket') {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    const vncWsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : ''
+    if (vncWsKey === '') {
       rejectUpgrade(400, 'Bad Request')
       return
     }
@@ -375,6 +409,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     // Authenticate via short-lived HMAC launch ticket, VNC session cookie, web session, or admin console session.
     let actor: ApprovalActor | undefined
     let sessionId = ''
+    let authKind: ActiveTunnel['authKind']
     let verifiedTicket: VncLaunchTicketPayload | undefined
     const requestedApprovalId = url.searchParams.get('approvalId') ?? undefined
     const reqCookies = cookies(req)
@@ -400,6 +435,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
             ? await deps.resolvePersonActor(ticketPerson)
             : { userId: ticketPerson.id, isAuditor: ticketPerson.role === 'auditor' }
           sessionId = `vnc-ticket:${parsedTicket.approvalId}:${ticketPerson.id}`
+          authKind = 'ticket'
           verifiedTicket = parsedTicket
         }
       }
@@ -411,6 +447,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
         if (sessionCheck.status === 'ok') {
           const { person } = sessionCheck
           sessionId = sessionCheck.sessionId
+          authKind = 'web'
           actor = deps.resolvePersonActor !== undefined
             ? await deps.resolvePersonActor(person)
             : { userId: person.id, isAuditor: person.role === 'auditor' }
@@ -422,6 +459,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       if (resolvedAdmin !== undefined) {
         actor = resolvedAdmin.actor
         sessionId = resolvedAdmin.sessionId
+        authKind = 'admin'
       }
     }
     if (clientSocket.destroyed) return
@@ -500,6 +538,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       workspaceId: workspace.id,
       approvalId: approval.id,
       kind: 'vnc',
+      ...(authKind !== undefined ? { authKind } : {}),
       clientSocket,
       upstreamSocket: null,
       onDestroyed: () => {
@@ -512,7 +551,8 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     // Re-check approval state after registering the tunnel to close the TOCTOU window,
     // before opening the upstream TCP socket so 'connect'/'error' listeners attach synchronously.
     const rechecked = await approvalStore.findActiveTakeoverForDevice(targetDeviceId, approval.id)
-    if (rechecked === undefined || clientSocket.destroyed || !activeTunnels.has(tunnel)) {
+    const rawRemainingMs = rechecked !== undefined ? Number(rechecked.expires_at) - Date.now() : 0
+    if (rechecked === undefined || rawRemainingMs <= 0 || clientSocket.destroyed || !activeTunnels.has(tunnel)) {
       activeTunnels.delete(tunnel)
       rejectUpgrade(403, 'Forbidden')
       return
@@ -522,13 +562,6 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     const upstreamSocket = net.connect(vncPort, vncHost)
     tunnel.upstreamSocket = upstreamSocket
 
-    const remainingMs = Math.max(100, Number(approval.expires_at) - Date.now())
-    const expireTimer = setTimeout(() => {
-      recordDisconnect('expired')
-      destroyTunnel(tunnel)
-    }, remainingMs)
-    expireTimer.unref()
-
     let handshakeDone = false
     const handshakeTimer = setTimeout(() => {
       if (!handshakeDone) {
@@ -537,6 +570,13 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       }
     }, UPGRADE_TIMEOUT_MS)
     handshakeTimer.unref()
+
+    const expireTimer = setTimeout(() => {
+      clearTimeout(handshakeTimer)
+      recordDisconnect('expired')
+      destroyTunnel(tunnel)
+    }, rawRemainingMs)
+    expireTimer.unref()
 
     const cleanup = (): void => {
       clearTimeout(handshakeTimer)

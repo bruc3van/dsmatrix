@@ -43,18 +43,44 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
 
   async function sweepExpiredAppSessions(): Promise<void> {
     if (sessionSweepRunning) return
-    const sessionIds = new Set<string>()
+    const webSessionIds = new Set<string>()
+    const vncTunnels: ActiveTunnel[] = []
     for (const tunnel of activeTunnels) {
-      if (tunnel.kind !== 'vnc' && tunnel.sessionId !== '') sessionIds.add(tunnel.sessionId)
+      if (tunnel.kind === 'vnc') {
+        vncTunnels.push(tunnel)
+        if (tunnel.authKind === 'web' && tunnel.sessionId !== '') webSessionIds.add(tunnel.sessionId)
+      } else if (tunnel.sessionId !== '') {
+        webSessionIds.add(tunnel.sessionId)
+      }
     }
-    if (sessionIds.size === 0) return
+    if (webSessionIds.size === 0 && vncTunnels.length === 0) return
     sessionSweepRunning = true
     try {
-      for (const sid of sessionIds) {
+      for (const sid of webSessionIds) {
         const status = await auth.checkWebSessionActive(sid).catch(() => 'ok' as const)
         if (status !== 'ok') {
           revokeSession(sid)
           deps.onBroadcastRevocation?.({ sessionId: sid })
+        }
+      }
+      const now = Date.now()
+      for (const tunnel of vncTunnels) {
+        if (!activeTunnels.has(tunnel)) continue
+        const person = await store.user(tunnel.userId).catch(() => undefined)
+        if (
+          person === undefined
+          || person.status !== 'active'
+          || person.role === 'auditor'
+          || person.role === 'secadmin'
+        ) {
+          destroyTunnel(tunnel)
+          continue
+        }
+        if (tunnel.approvalId !== undefined && deps.approvalStore !== undefined) {
+          const apr = await deps.approvalStore.getApprovalRow(tunnel.approvalId).catch(() => undefined)
+          if (apr === undefined || apr.status !== 'pending' || Number(apr.expires_at) <= now) {
+            destroyTunnel(tunnel)
+          }
         }
       }
     } finally {
@@ -200,6 +226,9 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
         await runQuotaCritical(async () => {
           const latest = await workspaceStore.getWorkspace(workspace.id)
           if (latest === undefined) throw new Error('workspace_not_found')
+          if (latest.pending_workspace_kind !== null && latest.pending_workspace_kind !== undefined) {
+            throw new Error('workspace_escalating')
+          }
           current = latest
           kind = latest.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
           if (latest.status !== 'running' && latest.status !== 'starting') {
@@ -393,8 +422,16 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
 
   async function sleepWorkspaceWithinLock(
     workspace: WebWorkspaceRow,
-    opts?: { demoteToWeb?: { memoryLimitBytes: number } },
+    opts?: {
+      demoteToWeb?: { memoryLimitBytes: number }
+      shouldProceed?: () => Promise<boolean>
+      requireNoPendingEscalation?: boolean
+    },
   ): Promise<WebWorkspaceRow | undefined> {
+    if (opts?.shouldProceed !== undefined) {
+      const ok = await opts.shouldProceed()
+      if (!ok) return undefined
+    }
     if (opts?.demoteToWeb !== undefined) {
       const current = await workspaceStore.getWorkspace(workspace.id)
       if (
@@ -402,6 +439,15 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
         || Number(current.kind_locked_by_admin ?? 0) === 1
         || current.pending_workspace_kind !== null
         || current.workspace_kind !== 'virtual_desktop'
+        || current.status !== 'running'
+      ) {
+        return undefined
+      }
+    } else if (opts?.requireNoPendingEscalation === true) {
+      const current = await workspaceStore.getWorkspace(workspace.id)
+      if (
+        current === undefined
+        || current.pending_workspace_kind !== null
         || current.status !== 'running'
       ) {
         return undefined
@@ -437,6 +483,23 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
       }, now)
       return undefined
     }
+    if (opts?.requireNoPendingEscalation === true) {
+      const slept = await workspaceStore.updateWorkspace(workspace.id, {
+        status: 'sleeping',
+        internalEndpoint: null,
+        vncInternalEndpoint: null,
+        stoppedAt: now,
+        requireNoPendingEscalation: true,
+      }, now)
+      if (slept !== undefined) return slept
+      await workspaceStore.updateWorkspace(workspace.id, {
+        status: 'sleeping',
+        internalEndpoint: null,
+        vncInternalEndpoint: null,
+        stoppedAt: now,
+      }, now)
+      return undefined
+    }
     return workspaceStore.updateWorkspace(workspace.id, {
       status: 'sleeping',
       pendingWorkspaceKind: null,
@@ -448,9 +511,13 @@ export function createWebProxyWorkspaceOps(deps: WebProxyDeps) {
 
   async function sleepWorkspace(
     workspace: WebWorkspaceRow,
-    opts?: { demoteToWeb?: { memoryLimitBytes: number } },
+    opts?: {
+      demoteToWeb?: { memoryLimitBytes: number }
+      shouldProceed?: () => Promise<boolean>
+      requireNoPendingEscalation?: boolean
+    },
   ): Promise<WebWorkspaceRow | undefined> {
-    if (opts?.demoteToWeb === undefined) {
+    if (opts?.demoteToWeb === undefined && opts?.shouldProceed === undefined && opts?.requireNoPendingEscalation !== true) {
       revokeWorkspace(workspace.id)
       appBusinessActivity.delete(workspace.id)
       deps.onBroadcastRevocation?.({ workspaceId: workspace.id })

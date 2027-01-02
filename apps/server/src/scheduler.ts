@@ -43,6 +43,7 @@ export function startAutomationScheduler(
   let maintenanceTimer: ReturnType<typeof setTimeout> | undefined
   let inflight: Promise<unknown> = Promise.resolve()
   let maintenanceInflight: Promise<unknown> = Promise.resolve()
+  const manualTicks = new Set<Promise<unknown>>()
 
   const runSchedulerOnly = async (now: number) => {
     let base = { enqueued: 0, skipped: 0, reclaimed: 0, timedOut: 0 }
@@ -70,10 +71,16 @@ export function startAutomationScheduler(
     return ws
   }
 
-  const tickNow = async (now = Date.now()): Promise<SchedulerTickSummary> => {
-    const base = await runSchedulerOnly(now)
-    const ws = await runMaintenanceOnly(now)
-    return { ...base, wokenWorkspaces: ws.woken, sleptWorkspaces: ws.slept }
+  const tickNow = (now = Date.now()): Promise<SchedulerTickSummary> => {
+    const promise = (async () => {
+      const base = await runSchedulerOnly(now)
+      const ws = await runMaintenanceOnly(now)
+      return { ...base, wokenWorkspaces: ws.woken, sleptWorkspaces: ws.slept }
+    })()
+    const tracked = promise.then(() => undefined, () => undefined)
+    manualTicks.add(tracked)
+    void tracked.finally(() => { manualTicks.delete(tracked) })
+    return promise
   }
 
   const schedule = (): void => {
@@ -117,7 +124,7 @@ export function startAutomationScheduler(
         clearTimeout(maintenanceTimer)
         maintenanceTimer = undefined
       }
-      await Promise.all([inflight, maintenanceInflight])
+      await Promise.all([inflight, maintenanceInflight, ...manualTicks])
     },
   }
 }

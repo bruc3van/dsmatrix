@@ -5,7 +5,7 @@
  */
 
 import { createHash, createPrivateKey, randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
   API,
@@ -95,6 +95,27 @@ function sanitizePromptMime(raw: string): string {
   return out.trim().slice(0, 120) || 'application/octet-stream'
 }
 
+function removeDirSymlinkSafe(dirPath: string): void {
+  const st = lstatSync(dirPath)
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    unlinkSync(dirPath)
+    return
+  }
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const childPath = resolve(dirPath, entry.name)
+    if (!isPathInsideRoot(childPath, dirPath)) continue
+    const childSt = lstatSync(childPath)
+    if (childSt.isSymbolicLink()) {
+      unlinkSync(childPath)
+    } else if (childSt.isDirectory()) {
+      removeDirSymlinkSafe(childPath)
+    } else {
+      unlinkSync(childPath)
+    }
+  }
+  rmdirSync(dirPath)
+}
+
 function pruneStaleInputAttachmentDirs(attachmentsRoot: string, currentRunId: string): void {
   let entries
   try {
@@ -125,7 +146,7 @@ function pruneStaleInputAttachmentDirs(attachmentsRoot: string, currentRunId: st
     if (item === undefined) continue
     if (i >= MAX_KEPT_ATTACHMENT_RUN_DIRS || now - item.mtimeMs > MAX_ATTACHMENT_RUN_DIR_AGE_MS) {
       try {
-        rmSync(item.fullPath, { recursive: true, force: true })
+        removeDirSymlinkSafe(item.fullPath)
       } catch (_rmErr) {
         // Ignore busy files while pruning old attachment directories.
       }
@@ -325,6 +346,40 @@ export async function prepareDeviceRunInputMedia(params: {
   }
 }
 
+async function readBoundedResponseBuffer(res: Response, maxBytes: number, sizeErrorCode: string): Promise<Buffer> {
+  const rawContentLen = res.headers.get('content-length')
+  if (rawContentLen !== null && rawContentLen.trim() !== '') {
+    const declaredLen = Number(rawContentLen)
+    if (Number.isFinite(declaredLen) && (declaredLen <= 0 || declaredLen > maxBytes)) {
+      await res.body?.cancel().catch(() => undefined)
+      throw new Error(sizeErrorCode)
+    }
+  }
+  if (res.body === null) {
+    throw new Error(sizeErrorCode)
+  }
+  const reader = res.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error(sizeErrorCode)
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (total === 0) throw new Error(sizeErrorCode)
+  return Buffer.concat(chunks, total)
+}
+
 export async function downloadDeviceRunInputAttachmentHttp(params: {
   readonly serverUrl: string
   readonly deviceId: string
@@ -363,9 +418,11 @@ export async function downloadDeviceRunInputAttachmentHttp(params: {
     token = await params.getAccessToken()
     res = await runOnce(token)
   }
-  if (!res.ok) throw new Error(`Input attachment download failed (${String(res.status)})`)
-  const buf = Buffer.from(await res.arrayBuffer())
-  if (buf.byteLength === 0 || buf.byteLength > MAX_RUN_INPUT_ATTACHMENT_BYTES) throw new Error('input_attachment_size_out_of_range')
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined)
+    throw new Error(`Input attachment download failed (${String(res.status)})`)
+  }
+  const buf = await readBoundedResponseBuffer(res, MAX_RUN_INPUT_ATTACHMENT_BYTES, 'input_attachment_size_out_of_range')
   if (createHash('sha256').update(buf).digest('hex') !== params.expectedSha256.trim().toLowerCase()) throw new Error('input_attachment_sha256_mismatch')
   return buf
 }
@@ -397,12 +454,10 @@ export async function downloadRunnerRunInputAttachment(params: {
     signal: reqSignal,
   })
   if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined)
     throw new Error(`runner_input_attachment_download_failed:${String(res.status)}`)
   }
-  const buf = Buffer.from(await res.arrayBuffer())
-  if (buf.byteLength === 0 || buf.byteLength > MAX_RUN_INPUT_ATTACHMENT_BYTES) {
-    throw new Error('runner_input_attachment_size_out_of_range')
-  }
+  const buf = await readBoundedResponseBuffer(res, MAX_RUN_INPUT_ATTACHMENT_BYTES, 'runner_input_attachment_size_out_of_range')
   const actualSha = createHash('sha256').update(buf).digest('hex')
   if (actualSha !== params.expectedSha256.trim().toLowerCase()) {
     throw new Error('runner_input_attachment_sha256_mismatch')

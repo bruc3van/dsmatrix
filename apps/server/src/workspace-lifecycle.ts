@@ -645,6 +645,21 @@ export function createWorkspaceLifecycle(deps: WorkspaceLifecycleDeps) {
               const webTier = resolveWorkspaceTierSpec(config, 'web')
               const demoted = await webProxy.sleepWorkspace(fresh, {
                 demoteToWeb: { memoryLimitBytes: webTier.memoryLimitBytes },
+                shouldProceed: async () => {
+                  if (webProxy.hasActiveVncTunnel(fresh.id)) return false
+                  const recheckNow = Date.now()
+                  if (webProxy.hasActiveAppTunnel(fresh.id)) {
+                    const lastBiz = webProxy.lastAppBusinessActivityAt(fresh.id) ?? Number(fresh.last_active_at ?? fresh.started_at ?? fresh.updated_at)
+                    const appQuietThresholdMs = Math.max(effectiveMinutes, 15) * 60_000
+                    if (recheckNow - lastBiz < appQuietThresholdMs) return false
+                  }
+                  const stillIdle = await webWorkspaceStore.isWorkspaceStillIdle(fresh.id, {
+                    now: recheckNow,
+                    guiIdleBeforeMs: recheckNow - effectiveMinutes * 60_000,
+                    requireVirtualDesktopUnlocked: true,
+                  })
+                  return stillIdle !== undefined && !webProxy.hasActiveVncTunnel(fresh.id)
+                },
               })
               if (demoted !== undefined) {
                 slept += 1
@@ -684,14 +699,31 @@ export function createWorkspaceLifecycle(deps: WorkspaceLifecycleDeps) {
               if (Date.now() - lastBiz < idleThresholdMs) return
             }
             try {
-              await webProxy.sleepWorkspace(fresh)
-              slept += 1
-              await store.audit({
-                actorType: 'system',
-                actorId: fresh.user_id,
-                action: 'workspace.slept_idle',
-                target: fresh.id,
+              const sleptRow = await webProxy.sleepWorkspace(fresh, {
+                requireNoPendingEscalation: true,
+                shouldProceed: async () => {
+                  if (webProxy.hasActiveVncTunnel(fresh.id)) return false
+                  const recheckNow = Date.now()
+                  if (webProxy.hasActiveAppTunnel(fresh.id)) {
+                    const lastBiz = webProxy.lastAppBusinessActivityAt(fresh.id) ?? Number(fresh.last_active_at ?? fresh.started_at ?? fresh.updated_at)
+                    if (recheckNow - lastBiz < idleThresholdMs) return false
+                  }
+                  const stillIdle = await webWorkspaceStore.isWorkspaceStillIdle(fresh.id, {
+                    now: recheckNow,
+                    activeIdleBeforeMs: recheckNow - idleThresholdMs,
+                  })
+                  return stillIdle !== undefined && !webProxy.hasActiveVncTunnel(fresh.id)
+                },
               })
+              if (sleptRow !== undefined) {
+                slept += 1
+                await store.audit({
+                  actorType: 'system',
+                  actorId: fresh.user_id,
+                  action: 'workspace.slept_idle',
+                  target: fresh.id,
+                })
+              }
             } catch (err) {
               console.warn('[scheduler] failed to sleep idle workspace:', ws.id, err)
             }

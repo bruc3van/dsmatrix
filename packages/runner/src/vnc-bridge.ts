@@ -18,6 +18,7 @@ import type { Duplex } from 'node:stream'
 
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 export const VNC_TICKET_HEADER = 'x-dsmatrix-vnc-ticket'
+const RFB_VERSION_3_8 = Buffer.from('RFB 003.008\n', 'ascii')
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
 const MAX_HANDSHAKE_BUF_BYTES = 64 * 1024
 const MAX_PENDING_CLIENT_BYTES = 1024 * 1024
@@ -470,6 +471,11 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
       while (clientStage !== 'passthrough') {
         if (clientStage === 'cli-ver') {
           if (clientRawBuf.byteLength < 12) return
+          const clientVer = clientRawBuf.subarray(0, 12)
+          if (!clientVer.equals(RFB_VERSION_3_8)) {
+            cleanup()
+            return
+          }
           clientRawBuf = clientRawBuf.subarray(12)
           clientStage = 'cli-sec-choice'
         } else if (clientStage === 'cli-sec-choice') {
@@ -497,9 +503,24 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
       while (!closed && wsFrameBuf.byteLength >= 2) {
         const b0 = wsFrameBuf[0] ?? 0
         const b1 = wsFrameBuf[1] ?? 0
+        if ((b0 & 0x70) !== 0) {
+          cleanup()
+          return
+        }
+        const fin = (b0 & 0x80) !== 0
         const opcode = b0 & 0x0f
+        const isKnownOpcode = opcode === 0x0 || opcode === 0x1 || opcode === 0x2 || opcode === 0x8 || opcode === 0x9 || opcode === 0xa
+        if (!isKnownOpcode) {
+          cleanup()
+          return
+        }
         const masked = (b1 & 0x80) !== 0
         let payloadLen = b1 & 0x7f
+        // RFC 6455 §5.5: control frames must not be fragmented and must have payload length <= 125.
+        if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
+          cleanup()
+          return
+        }
         let offset = 2
         if (payloadLen === 126) {
           if (wsFrameBuf.byteLength < 4) return

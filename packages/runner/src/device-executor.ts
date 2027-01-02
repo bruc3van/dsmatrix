@@ -581,18 +581,13 @@ async function startDeviceRunBridge(params: {
       }
       const aprGet = /^\/approvals\/([^/]+)$/u.exec(path)
       if (method === 'GET' && aprGet !== null) {
-        if (params.callbacks.getApproval === undefined) {
-          sendJson(res, 501, { error: 'not_supported' })
-          return
-        }
+        if (params.callbacks.getApproval === undefined) { sendJson(res, 501, { error: 'not_supported' }); return }
+        const approvalId = safeDecode(aprGet[1] ?? '')
+        if (!createdApprovalIds.has(approvalId)) { sendJson(res, 403, { error: 'approval_not_owned_by_run' }); return }
         const waitMs = Number(url.searchParams.get('waitMs') ?? '0')
         const ac = new AbortController()
         req.once('close', () => ac.abort())
-        sendJson(res, 200, await params.callbacks.getApproval(
-          safeDecode(aprGet[1] ?? ''),
-          Number.isFinite(waitMs) ? waitMs : 0,
-          ac.signal,
-        ))
+        sendJson(res, 200, await params.callbacks.getApproval(approvalId, Number.isFinite(waitMs) ? waitMs : 0, ac.signal))
         return
       }
       if (method === 'POST' && path === '/vnc/session') {

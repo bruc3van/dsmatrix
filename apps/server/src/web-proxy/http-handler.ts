@@ -12,9 +12,11 @@ import {
   AUTH_REQUIRED_HEADER,
   HOP_BY_HOP_HEADERS,
   HTTP_UPSTREAM_TIMEOUT_MS,
+  parseConnectionNominatedHeaders,
   requestLang,
   rewriteSetCookieForWorkspace,
   stripWorkspaceRequestCookies,
+  VNC_TICKET_HEADER,
   WEB_COOKIE,
   WORKSPACE_STATUS_HEADER,
   type WebProxyDeps,
@@ -279,11 +281,12 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
     const isWorkspaceRootGet = method === 'GET' && isWorkspaceRootPath
     const isWorkspaceRootHead = method === 'HEAD' && isWorkspaceRootPath
     const forwardHeaders: Record<string, string | string[]> = {}
+    const connNominated = parseConnectionNominatedHeaders(req.headers['connection'])
     for (const [key, value] of Object.entries(req.headers)) {
       if (value === undefined) continue
       const lower = key.toLowerCase()
-      if (HOP_BY_HOP_HEADERS.has(lower)) continue
-      if (lower === WEB_TICKET_HEADER) continue
+      if (HOP_BY_HOP_HEADERS.has(lower) || connNominated.has(lower)) continue
+      if (lower === WEB_TICKET_HEADER || lower === VNC_TICKET_HEADER) continue
       if (lower === 'x-forwarded-proto' || lower === 'x-forwarded-prefix' || lower === 'x-forwarded-for') continue
       if ((isWorkspaceRootGet || isWorkspaceRootHead) && (lower === 'if-none-match' || lower === 'if-modified-since')) continue
       if (isWorkspaceRootGet && lower === 'accept-encoding') continue

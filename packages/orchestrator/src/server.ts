@@ -479,6 +479,10 @@ export function createOrchestratorServer(
         }
         const removeVolume = url.searchParams.get('removeVolume') === '1'
         const volumeRef = url.searchParams.get('volumeRef') ?? undefined
+        if (volumeRef !== undefined && !VOLUME_REF_RE.test(volumeRef)) {
+          sendJson(res, 400, { error: 'invalid_volume_ref' })
+          return
+        }
         inFlightEnsure.get(workspaceId)?.abortController.abort()
         await enqueueWorkspaceOp(workspaceId, () => driver.remove(workspaceId, { removeVolume, ...(volumeRef !== undefined ? { volumeRef } : {}) }))
         sendJson(res, 200, { ok: true })
