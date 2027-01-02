@@ -438,7 +438,10 @@ export function verifyFeishuWebhook(
     : typeof senderId['user_id'] === 'string'
       ? senderId['user_id']
       : null
-  const rawChatType = typeof msg['chat_type'] === 'string' ? msg['chat_type'].trim().toLowerCase() : ''
+  const hasChatType = msg['chat_type'] !== undefined && msg['chat_type'] !== null
+  const rawChatType = typeof msg['chat_type'] === 'string'
+    ? msg['chat_type'].trim().toLowerCase()
+    : (hasChatType ? '__invalid__' : '')
   const chatType: 'p2p' | 'group' = rawChatType === '' || rawChatType === 'p2p' ? 'p2p' : 'group'
   const messageId = typeof msg['message_id'] === 'string' && msg['message_id'].trim() !== ''
     ? msg['message_id'].trim()

@@ -17,6 +17,7 @@ import {
   toInboundFileAttachment,
 } from '@dsmatrix/im-adapters'
 import { wecomAibotDriver } from '../../../packages/im-adapters/src/drivers/wecom-aibot.ts'
+import { AccountReconciler } from '../../../packages/im-gateway/src/reconciler.ts'
 import { createApp } from '../../../apps/server/src/app.ts'
 import { putArtifactBlobFromBuffer } from '../../../apps/server/src/artifacts.ts'
 import { loadConfig } from '../../../apps/server/src/config.ts'
@@ -55,7 +56,12 @@ function buildCustomZip(entries, opts = {}) {
     const payload = method === 8 ? deflateRawSync(rawData) : rawData
     const compSize = entry.compSizeOverride ?? payload.byteLength
     const uncompSize = entry.uncompSizeOverride ?? rawData.byteLength
+    const lfhCompSize = entry.lfhCompSizeOverride ?? compSize
+    const lfhUncompSize = entry.lfhUncompSizeOverride ?? uncompSize
     const flags = entry.flags ?? 0x0800
+    const lfhExtra = entry.lfhExtra ?? Buffer.alloc(0)
+    const cdExtra = entry.cdExtra ?? Buffer.alloc(0)
+    const dataDescriptor = entry.dataDescriptor ?? Buffer.alloc(0)
     const lfhOff = entry.reuseLfhIndex !== undefined ? entryOffsets[entry.reuseLfhIndex] : offset
     entryOffsets.push(lfhOff)
 
@@ -67,12 +73,12 @@ function buildCustomZip(entries, opts = {}) {
       lfh.writeUInt16LE(method, 8)
       lfh.writeUInt32LE(0, 10)
       lfh.writeUInt32LE(0, 14)
-      lfh.writeUInt32LE(compSize, 18)
-      lfh.writeUInt32LE(uncompSize, 22)
+      lfh.writeUInt32LE(lfhCompSize, 18)
+      lfh.writeUInt32LE(lfhUncompSize, 22)
       lfh.writeUInt16LE(lfhNameBuf.byteLength, 26)
-      lfh.writeUInt16LE(0, 28)
-      localParts.push(lfh, lfhNameBuf, payload)
-      offset += lfh.byteLength + lfhNameBuf.byteLength + payload.byteLength
+      lfh.writeUInt16LE(lfhExtra.byteLength, 28)
+      localParts.push(lfh, lfhNameBuf, lfhExtra, payload, dataDescriptor)
+      offset += lfh.byteLength + lfhNameBuf.byteLength + lfhExtra.byteLength + payload.byteLength + dataDescriptor.byteLength
     }
 
     const cdh = Buffer.alloc(46)
@@ -86,13 +92,13 @@ function buildCustomZip(entries, opts = {}) {
     cdh.writeUInt32LE(compSize, 20)
     cdh.writeUInt32LE(uncompSize, 24)
     cdh.writeUInt16LE(cdNameBuf.byteLength, 28)
-    cdh.writeUInt16LE(0, 30)
+    cdh.writeUInt16LE(cdExtra.byteLength, 30)
     cdh.writeUInt16LE(0, 32)
     cdh.writeUInt16LE(0, 34)
     cdh.writeUInt16LE(0, 36)
     cdh.writeUInt32LE(0, 38)
     cdh.writeUInt32LE(lfhOff, 42)
-    cdParts.push(cdh, cdNameBuf)
+    cdParts.push(cdh, cdNameBuf, cdExtra)
   }
 
   const cdBuf = Buffer.concat(cdParts)
@@ -168,13 +174,132 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
         name: 'word/_rels/document.xml.rels',
         method: 8,
         data: Buffer.from(
-          '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://dsmatrix.example/docs" TargetMode="External"/></Relationships>',
+          '<Relationships><!-- TargetMode="External" --><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://dsmatrix.example/docs?a=1&amp;b=2" TargetMode=" External "/></Relationships>',
           'utf8',
         ),
       },
     ], { zip64: true })
     const validRes = toInboundFileAttachment('ok_z64', validZip64Docx, 0, 'ok.docx')
     assert.equal(validRes.downloadError, undefined, `valid ZIP64 DOCX with external hyperlink must pass: ${validRes.downloadError}`)
+
+    // 1b. Valid GPBF bit-3 (0x0008) streaming DOCX with 16-byte signatured, 12-byte signatureless, and 24-byte ZIP64 Data Descriptors.
+    const makeDd16 = (comp, uncomp) => {
+      const dd = Buffer.alloc(16)
+      dd.writeUInt32LE(0x08074b50, 0)
+      dd.writeUInt32LE(0, 4)
+      dd.writeUInt32LE(comp, 8)
+      dd.writeUInt32LE(uncomp, 12)
+      return dd
+    }
+    const makeDd12 = (comp, uncomp) => {
+      const dd = Buffer.alloc(12)
+      dd.writeUInt32LE(0, 0)
+      dd.writeUInt32LE(comp, 4)
+      dd.writeUInt32LE(uncomp, 8)
+      return dd
+    }
+    const makeDd24 = (comp, uncomp) => {
+      const dd = Buffer.alloc(24)
+      dd.writeUInt32LE(0x08074b50, 0)
+      dd.writeUInt32LE(0, 4)
+      dd.writeBigUInt64LE(BigInt(comp), 8)
+      dd.writeBigUInt64LE(BigInt(uncomp), 16)
+      return dd
+    }
+    const ctXml = Buffer.from('<Types/>', 'utf8')
+    const docXml = Buffer.from('<w:document><w:body/></w:document>', 'utf8')
+    const relsXml = Buffer.from('<Relationships/>', 'utf8')
+    const ctDeflated = deflateRawSync(ctXml)
+    const docDeflated = deflateRawSync(docXml)
+    const streamingDocx = buildCustomZip([
+      {
+        name: '[Content_Types].xml',
+        data: ctXml,
+        method: 8,
+        flags: 0x0808,
+        lfhCompSizeOverride: 0,
+        lfhUncompSizeOverride: 0,
+        dataDescriptor: makeDd16(ctDeflated.byteLength, ctXml.byteLength),
+      },
+      {
+        name: 'word/document.xml',
+        data: docXml,
+        method: 8,
+        flags: 0x0808,
+        lfhCompSizeOverride: 0,
+        lfhUncompSizeOverride: 0,
+        dataDescriptor: makeDd12(docDeflated.byteLength, docXml.byteLength),
+      },
+      {
+        name: '_rels/.rels',
+        data: relsXml,
+        method: 0,
+        flags: 0x0808,
+        lfhCompSizeOverride: 0,
+        lfhUncompSizeOverride: 0,
+        dataDescriptor: makeDd24(relsXml.byteLength, relsXml.byteLength),
+      },
+    ])
+    assert.equal(
+      toInboundFileAttachment('ok_stream_bit3', streamingDocx, 0, 'stream.docx').downloadError,
+      undefined,
+      'valid GPBF bit-3 streaming DOCX with data descriptors must pass',
+    )
+
+    // 1c. ZIP64 LFH extra field validation: matching 16-byte layout & minimal 8-byte layout pass; mismatch fails closed.
+    const makeZ64Extra16 = (uncomp, comp) => {
+      const ex = Buffer.alloc(20)
+      ex.writeUInt16LE(0x0001, 0)
+      ex.writeUInt16LE(16, 2)
+      ex.writeBigUInt64LE(BigInt(uncomp), 4)
+      ex.writeBigUInt64LE(BigInt(comp), 12)
+      return ex
+    }
+    const makeZ64Extra8 = (val) => {
+      const ex = Buffer.alloc(12)
+      ex.writeUInt16LE(0x0001, 0)
+      ex.writeUInt16LE(8, 2)
+      ex.writeBigUInt64LE(BigInt(val), 4)
+      return ex
+    }
+    const validZ64Lfh = buildCustomZip([
+      {
+        name: '[Content_Types].xml',
+        data: ctXml,
+        method: 8,
+        lfhCompSizeOverride: 0xffffffff,
+        lfhUncompSizeOverride: 0xffffffff,
+        lfhExtra: makeZ64Extra16(ctXml.byteLength, ctDeflated.byteLength),
+      },
+      {
+        name: 'word/document.xml',
+        data: docXml,
+        method: 8,
+        lfhCompSizeOverride: 0xffffffff,
+        lfhExtra: makeZ64Extra8(docDeflated.byteLength),
+      },
+    ], { zip64: true })
+    assert.equal(
+      toInboundFileAttachment('ok_z64_lfh', validZ64Lfh, 0, 'z64lfh.docx').downloadError,
+      undefined,
+      'valid ZIP64 LFH extra fields must pass',
+    )
+    const badZ64Lfh = buildCustomZip([
+      {
+        name: '[Content_Types].xml',
+        data: ctXml,
+        method: 8,
+        lfhCompSizeOverride: 0xffffffff,
+        lfhUncompSizeOverride: 0xffffffff,
+        lfhExtra: makeZ64Extra16(ctXml.byteLength + 10, ctDeflated.byteLength),
+      },
+      { name: 'word/document.xml', data: docXml, method: 8 },
+    ], { zip64: true })
+    assert.equal(
+      toInboundFileAttachment('bad_z64_lfh', badZ64Lfh, 0, 'badz64lfh.docx').downloadError,
+      'unsupported_file_format',
+      'mismatched ZIP64 LFH extra field sizes must be rejected',
+    )
 
     // 2. ZIP64 CD overlapping ZIP64 EOCD must be rejected.
     const overlapZ64 = buildCustomZip(baseEntries, { zip64: true, cdSizeOverride: 2000 })
@@ -287,6 +412,38 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
       'external file:// hyperlink relationship must be rejected',
     )
 
+    // 7b. XML numeric entity obfuscation bypasses in [Content_Types].xml and *.rels must be rejected.
+    const entityMacroCt = buildCustomZip([
+      {
+        name: '[Content_Types].xml',
+        data: Buffer.from('<Types><Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.&#x6d;acroEnabled.main+xml"/></Types>'),
+      },
+      { name: 'word/document.xml', data: Buffer.from('<w:document/>') },
+    ])
+    assert.equal(toInboundFileAttachment('ent_macro_ct', entityMacroCt, 0, 'ent.docx').downloadError, 'unsupported_file_format')
+
+    const entityExtTpl = buildCustomZip([
+      ...baseEntries,
+      {
+        name: 'word/_rels/settings.xml.rels',
+        data: Buffer.from(
+          '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://example.invalid/t.dotm" TargetMode="&#69;xternal"/></Relationships>',
+        ),
+      },
+    ])
+    assert.equal(toInboundFileAttachment('ent_ext_tpl', entityExtTpl, 0, 'enttpl.docx').downloadError, 'unsupported_file_format')
+
+    const entityFileTarget = buildCustomZip([
+      ...baseEntries,
+      {
+        name: 'word/_rels/document.xml.rels',
+        data: Buffer.from(
+          '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="&#102;ile:///etc/passwd" TargetMode="External"/></Relationships>',
+        ),
+      },
+    ])
+    assert.equal(toInboundFileAttachment('ent_file', entityFileTarget, 0, 'entfile.docx').downloadError, 'unsupported_file_format')
+
     // 8. Trailing-dot extension spoofing must be rejected instead of falling back to declaredMime.
     const trailingDotRes = toInboundFileAttachment('trail_dot', Buffer.from('echo hello'), 0, 'runner.exe.', 'text/plain')
     assert.equal(trailingDotRes.downloadError, 'unsupported_file_format')
@@ -362,6 +519,15 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
     )
     assert.equal(fsTopic.chatType, 'group', 'Feishu webhook topic chat must fail-closed to group')
     assert.ok(fsTopic.dedupKey !== null && fsTopic.dedupKey.startsWith('fs_sig:'), 'Feishu webhook must always emit a replay dedupKey')
+    const fsNonStringType = verifyFeishuWebhook(
+      JSON.stringify({
+        token: 'verify-tok-1',
+        event: { message: { chat_id: 'oc_num_1', chat_type: 2, content: JSON.stringify({ text: 'hello' }) } },
+      }),
+      {},
+      { verificationToken: 'verify-tok-1', apiBase: 'https://open.feishu.cn' },
+    )
+    assert.equal(fsNonStringType.chatType, 'group', 'Feishu webhook non-string chat_type must fail-closed to group')
 
     // 2. DingTalk webhook unknown non-empty conversationType fails closed to group.
     const dtTs = String(Date.now())
@@ -400,10 +566,30 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
         socket.on('error', () => wsSockets.delete(socket))
         const accept = createHash('sha1').update(String(req.headers['sec-websocket-key']) + WS_GUID).digest('base64')
         socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-        socket.write(encodeUnmaskedServerFrame(0x9, Buffer.alloc(130, 0x41)))
+        if (req.url === '/frag-ok') {
+          const f1 = Buffer.from('hello ', 'utf8')
+          const f2 = Buffer.from('frag', 'utf8')
+          const f3 = Buffer.from('ment', 'utf8')
+          socket.write(Buffer.concat([Buffer.from([0x01, f1.byteLength]), f1]))
+          socket.write(Buffer.concat([Buffer.from([0x00, f2.byteLength]), f2]))
+          socket.write(Buffer.concat([Buffer.from([0x80, f3.byteLength]), f3]))
+        } else {
+          socket.write(encodeUnmaskedServerFrame(0x9, Buffer.alloc(130, 0x41)))
+        }
       })
       await new Promise((r) => wsServer.listen(0, '127.0.0.1', r))
-      const badWsUrl = `ws://127.0.0.1:${String(wsServer.address().port)}/bad-ctrl`
+      const wsPort = String(wsServer.address().port)
+      const fragText = await new Promise((resolveText, rejectText) => {
+        let sock
+        connectAdapterWebSocket(`ws://127.0.0.1:${wsPort}/frag-ok`, {
+          onText: (t) => { sock?.close(1000, 'done'); resolveText(t) },
+          onError: (err) => rejectText(err),
+          onClose: () => undefined,
+        }).then((s) => { sock = s }).catch(rejectText)
+      })
+      assert.equal(fragText, 'hello fragment', 'fragmented RFC 6455 text data frames must remain allowed')
+
+      const badWsUrl = `ws://127.0.0.1:${wsPort}/bad-ctrl`
       let closePromiseResolve
       const closedPromise = new Promise((r) => { closePromiseResolve = r })
       await connectAdapterWebSocket(badWsUrl, {
@@ -464,6 +650,65 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
       assert.equal(inboundCompleted, true)
       assert.equal(disconnectSettled, true)
       wcConn = undefined
+
+      // 6. AccountReconciler stopAccount aborts in-flight postInbound promptly instead of hanging for 15-30s.
+      let abortFired = false
+      const reconciler = new AccountReconciler({
+        instanceId: 'gw-abort-test',
+        poolTag: 'default',
+        maxAccounts: 4,
+        serverCallbackUrl: 'http://127.0.0.1:1',
+        token: 'tok-abort-test',
+        fetchImpl: async (url, init) => {
+          const urlStr = String(url)
+          if (urlStr.endsWith('/internal/im/reconcile')) {
+            return new Response(JSON.stringify({ accounts: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          if (urlStr.endsWith('/internal/im/inbound')) {
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                abortFired = true
+                reject(new Error('aborted'))
+              }, { once: true })
+            })
+          }
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+        },
+      })
+      const fakeEntry = {
+        accountId: 'acc_abort_1',
+        provider: 'feishu',
+        revision: 1,
+        conn: undefined,
+        status: 'connected',
+        lastError: null,
+        cursor: undefined,
+        stopped: false,
+        stopAbort: new AbortController(),
+        evictTimer: undefined,
+        leaseDeadlineMono: performance.now() + 60_000,
+        leaseTimer: undefined,
+      }
+      reconciler.running.set('acc_abort_1', fakeEntry)
+      const postPromise = reconciler.postInbound({
+        provider: 'feishu',
+        accountId: 'acc_abort_1',
+        transportMode: 'gateway',
+        kind: 'message',
+        chatType: 'p2p',
+        externalChatId: 'oc_abort',
+        threadId: '',
+        sender: { externalUserId: 'ou_abort' },
+        messageId: 'm_abort_1',
+        text: 'hello',
+        mentionedBot: true,
+        occurredAt: Date.now(),
+      }, fakeEntry).catch(() => 'aborted')
+      await Promise.resolve()
+      await reconciler.stopAccount('acc_abort_1', fakeEntry)
+      assert.equal(await postPromise, 'aborted')
+      assert.equal(abortFired, true, 'stopAccount must abort in-flight postInbound immediately')
+      await reconciler.close()
     } finally {
       await wcConn?.disconnect().catch(() => undefined)
       await wecomStub?.close().catch(() => undefined)
@@ -652,6 +897,36 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
       assert.equal(String(boundaryEnv.body).includes('ghp_9a8b7c6d5e4f'), false, 'truncated secret prefix must never leak across 3,600-char boundary')
       assert.ok(String(boundaryEnv.body).includes('[REDACTED:'), 'boundary secret must be redacted before truncation')
 
+      // 5b. Oversized (>2 MB) final_reply_text must NOT trigger whole-reply DLP scan-limit hiding for benign prefix,
+      // must still redact secrets straddling char 3,600, and must preserve truncation notice.
+      const hugeReply = 'B'.repeat(3_580) + ' ' + syntheticBoundaryToken + ' ' + 'Y'.repeat(2_200_000)
+      const hugeRun = await app.automationStore.createMemberRun({
+        userId: alice.id,
+        triggeredBy: alice.id,
+        targetDeviceId: devId,
+        targetWorkspaceId: ws.id,
+        prompt: 'huge reply dlp test',
+        triggerKind: 'im',
+        imProvider: 'feishu',
+        imChatId: 'oc_dlp_huge',
+        imAccountId: fsAcc.id,
+        imSessionId: sess.id,
+      })
+      await db.run(
+        "UPDATE task_runs SET status = 'succeeded', final_reply_text = $1, finished_at = $2 WHERE tenant_id = $3 AND id = $4",
+        [hugeReply, Date.now(), tenantId, hugeRun.id],
+      )
+      await app.imOutbound.notifyRunTerminal(await app.automationStore.getRun(hugeRun.id))
+      const outboxHuge = await db.get(
+        "SELECT envelope_json FROM im_outbound_deliveries WHERE tenant_id = $1 AND external_chat_id = 'oc_dlp_huge' ORDER BY created_at DESC LIMIT 1",
+        [tenantId],
+      )
+      const hugeBody = String(JSON.parse(outboxHuge.envelope_json).body)
+      assert.equal(hugeBody.includes('内容触发安全扫描上限'), false, 'oversized >2 MB reply must scan bounded summary prefix without hiding benign content')
+      assert.equal(hugeBody.includes('ghp_9a8b7c6d5e4f'), false, 'boundary secret in >2 MB reply must still be redacted')
+      assert.ok(hugeBody.includes('[REDACTED:'), 'boundary secret in >2 MB reply must be redacted')
+      assert.ok(hugeBody.includes('内容已截断'), 'truncation notice must be preserved for >2 MB reply')
+
       const obfuscatedMd = 'Token: sk-**9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d** and sk-<think>skip</think>8f7e6d5c4b3a291807f6e5d4c3b2a190'
       const obfEnq = await app.imOutbound.enqueueAndTryDeliver({
         accountId: fsAcc.id,
@@ -668,13 +943,20 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
       assert.equal(fsRendered.includes('9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d'), false, 'Markdown-obfuscated secret must not reconstruct in Feishu')
       assert.equal(wxRendered.includes('8f7e6d5c4b3a291807f6e5d4c3b2a190'), false, '<think>-split secret must not reconstruct')
 
-      // 6. Fence balancing must not emit an empty ```lang\n``` chunk when split falls right before closing fence.
-      const tightCode = `\`\`\`python\n${'x'.repeat(70)}\n\`\`\``
+      // 6. Fence balancing must not emit an empty ```lang\n``` or ~~~\n~~~ chunk when split falls before closing fence + trailing text.
+      const tightCode = `\`\`\`python\n${'x'.repeat(70)}\n\`\`\`\nAfter code`
       const tightChunks = formatMarkdownForProvider('wecom', tightCode, 128)
       for (const chunk of tightChunks) {
-        assert.notEqual(chunk.trim(), '```python\n```', 'must not emit empty code block chunk')
+        assert.equal(chunk.includes('```python\n```'), false, `must not emit empty code block chunk: ${JSON.stringify(chunk)}`)
         assert.ok(Buffer.byteLength(chunk, 'utf8') <= 128)
       }
+      const tildeCode = `~~~yaml\n${'k: v\n'.repeat(18)}~~~   \nAfter tilde`
+      const tildeChunks = formatMarkdownForProvider('wecom', tildeCode, 128)
+      for (const chunk of tildeChunks) {
+        assert.equal(chunk.includes('~~~yaml\n~~~'), false, `must not emit empty tilde block chunk: ${JSON.stringify(chunk)}`)
+        assert.ok(Buffer.byteLength(chunk, 'utf8') <= 128)
+      }
+      assert.ok(tildeChunks.some((c) => c.includes('After tilde')), 'trailing text after tilde fence close must be preserved')
 
       // 7. SSRF guard: benchmark/IETF IPv4 ranges, IPv6 IMDS, bracketed IPv6 & default-port allowlist, and HTTP proxy IP pinning.
       delete process.env['DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS']

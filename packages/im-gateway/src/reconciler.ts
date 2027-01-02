@@ -58,6 +58,7 @@ interface RunningEntry {
   lastError: string | null
   cursor: Record<string, string> | undefined
   stopped: boolean
+  readonly stopAbort: AbortController
   evictTimer: ReturnType<typeof setTimeout> | undefined
   leaseDeadlineMono: number
   leaseTimer: ReturnType<typeof setTimeout> | undefined
@@ -266,7 +267,7 @@ export class AccountReconciler {
             'content-type': 'application/json',
           },
           body,
-          signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), this.closeAbort.signal]),
+          signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), this.closeAbort.signal, entry.stopAbort.signal]),
         })
         if (res.ok) {
           void res.body?.cancel().catch(() => undefined)
@@ -309,14 +310,18 @@ export class AccountReconciler {
           }
           const onAbort = (): void => {
             clearTimeout(delayTimer)
+            this.closeAbort.signal.removeEventListener('abort', onAbort)
+            entry.stopAbort.signal.removeEventListener('abort', onAbort)
             resolveDelay()
           }
           const delayTimer = setTimeout(() => {
             this.closeAbort.signal.removeEventListener('abort', onAbort)
+            entry.stopAbort.signal.removeEventListener('abort', onAbort)
             resolveDelay()
           }, 200 * (attempt + 1))
           delayTimer.unref?.()
           this.closeAbort.signal.addEventListener('abort', onAbort, { once: true })
+          entry.stopAbort.signal.addEventListener('abort', onAbort, { once: true })
         })
       }
     }
@@ -328,6 +333,7 @@ export class AccountReconciler {
     if (existing === undefined) return
     if (expectedEntry !== undefined && existing !== expectedEntry) return
     existing.stopped = true
+    existing.stopAbort.abort()
     if (existing.evictTimer !== undefined) {
       clearTimeout(existing.evictTimer)
       existing.evictTimer = undefined
@@ -363,6 +369,7 @@ export class AccountReconciler {
       lastError: null,
       cursor: spec.cursor,
       stopped: false,
+      stopAbort: new AbortController(),
       evictTimer: undefined,
       leaseDeadlineMono: anchorMono + Math.max(500, leaseTtlMs),
       leaseTimer: undefined,
@@ -445,6 +452,7 @@ export class AccountReconciler {
     } catch (err) {
       if (entry.stopped || this.closed) return
       entry.stopped = true
+      entry.stopAbort.abort()
       const message = err instanceof Error ? err.message : String(err)
       if (entry.leaseTimer !== undefined) {
         clearTimeout(entry.leaseTimer)
