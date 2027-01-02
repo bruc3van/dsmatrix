@@ -58,7 +58,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       writeRawHttpReject(clientSocket, 405, 'Method Not Allowed')
       return
     }
-    if (String(req.headers['upgrade'] ?? '').toLowerCase() !== 'websocket') {
+    if (String(req.headers['upgrade'] ?? '').trim().toLowerCase() !== 'websocket') {
       writeRawHttpReject(clientSocket, 400, 'Bad Request')
       return
     }
@@ -153,9 +153,14 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       'Upgrade: websocket',
       'Connection: Upgrade',
     ]
+    const PROTECTED_WS_HEADERS = new Set([
+      'sec-websocket-key',
+      'sec-websocket-version',
+      'sec-websocket-protocol',
+      'sec-websocket-extensions',
+    ])
     const UPGRADE_STRIP_HEADERS = new Set([
       ...HOP_BY_HOP_HEADERS,
-      ...parseConnectionNominatedHeaders(req.headers['connection']),
       'host',
       'content-length',
       'expect',
@@ -165,6 +170,9 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       'x-forwarded-prefix',
       'x-forwarded-for',
     ])
+    for (const nominated of parseConnectionNominatedHeaders(req.headers['connection'])) {
+      if (!PROTECTED_WS_HEADERS.has(nominated)) UPGRADE_STRIP_HEADERS.add(nominated)
+    }
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue
       const lower = k.toLowerCase()
@@ -626,7 +634,10 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     ]
     for (const key of ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol']) {
       const val = req.headers[key]
-      if (typeof val === 'string' && val !== '') headerLines.push(`${key}: ${val}`)
+      if (typeof val === 'string') {
+        const trimmed = val.trim()
+        if (trimmed !== '' && !/[\r\n]/u.test(trimmed)) headerLines.push(`${key}: ${trimmed}`)
+      }
     }
     headerLines.push('', '')
 

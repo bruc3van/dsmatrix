@@ -212,7 +212,7 @@ async function placeTempBlobAtFinal(
       return
     }
   }
-  await rename(tmpPath, finalPath)
+  throw new HttpError(409, 'artifact_blob_write_conflict', 'failed to place artifact blob atomically after retries')
 }
 
 export async function putArtifactBlobFromBuffer(
@@ -232,6 +232,7 @@ export async function putArtifactBlobFromBuffer(
   const tmpPath = join(artifactsDir, `.tmp-${randomToken(12)}`)
   try {
     await writeFile(tmpPath, data, { flag: 'wx', mode: 0o600 })
+    await assertShardDirFenced(artifactsDir, finalPath)
     const deduplicated = await upsertArtifactBlobRow(db, tenantId, sha256, data.byteLength, storageKey, now)
     await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, data.byteLength)
     return { sha256, sizeBytes: data.byteLength, storageKey, deduplicated }
@@ -279,6 +280,7 @@ export async function putArtifactBlobFromStream(
     }
     const storageKey = blobStorageKey(sha256)
     const finalPath = resolveBlobPath(artifactsDir, storageKey)
+    await assertShardDirFenced(artifactsDir, finalPath)
     const deduplicated = await upsertArtifactBlobRow(db, tenantId, sha256, totalBytes, storageKey, now)
     await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, totalBytes)
     return { sha256, sizeBytes: totalBytes, storageKey, deduplicated }

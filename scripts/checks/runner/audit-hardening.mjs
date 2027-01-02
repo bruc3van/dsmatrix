@@ -166,6 +166,98 @@ export function registerRunnerAuditHardeningTests() {
       assert.equal(badVer.upgraded, true)
       assert.equal(badVer.closed, true, 'non-RFB-003.008 client version must close connection')
 
+      // 5. Unsolicited continuation frame (opcode=0x0) without open fragment must close.
+      const strayCont = await sendFrameAfterUpgrade(makeMaskedFrame(0x80, Buffer.from('RFB ')))
+      assert.equal(strayCont.upgraded, true)
+      assert.equal(strayCont.closed, true, 'unsolicited continuation frame must close connection')
+
+      // 6. New data frame interrupting an open fragmented message must close.
+      const interruptedFrag = await sendFrameAfterUpgrade(Buffer.concat([
+        makeMaskedFrame(0x02, Buffer.from('RFB ')),
+        makeMaskedFrame(0x82, Buffer.from('003.008\n')),
+      ]))
+      assert.equal(interruptedFrag.upgraded, true)
+      assert.equal(interruptedFrag.closed, true, 'data frame inside open fragment must close connection')
+
+      // 7. Split RFB 003.008\n (4 + 8 bytes) via valid fragmented WS binary + continuation frames
+      //    with an interleaved Ping control frame must succeed and receive Pong + SecurityResult OK.
+      const splitResult = await new Promise((resolveOutcome) => {
+        const sock = net.connect(bridge.port, '127.0.0.1', () => {
+          sock.write([
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${String(bridge.port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            `${VNC_TICKET_HEADER}: ${makeVncTicket(secret, 't_vnc', 'ws_vnc')}`,
+            '',
+            '',
+          ].join('\r\n'))
+        })
+        let upgraded = false
+        let rawHead = Buffer.alloc(0)
+        let receivedPong = false
+        let closedEarly = false
+        let sawServerSecTypes = false
+        let sentClientVersionEnd = false
+        let sentClientSecChoice = false
+        let gotSecResultOk = false
+        const maybeSendSecChoice = () => {
+          if (sawServerSecTypes && sentClientVersionEnd && !sentClientSecChoice && !sock.destroyed) {
+            sentClientSecChoice = true
+            sock.write(makeMaskedFrame(0x82, Buffer.from([1])))
+          }
+        }
+        const guard = setTimeout(() => { sock.destroy(); resolveOutcome({ upgraded, receivedPong, closedEarly, gotSecResultOk }) }, 1_500)
+        sock.on('data', (chunk) => {
+          if (!upgraded) {
+            rawHead = Buffer.concat([rawHead, chunk])
+            const sepIdx = rawHead.indexOf('\r\n\r\n')
+            if (sepIdx !== -1) {
+              upgraded = rawHead.subarray(0, sepIdx).toString('latin1').includes('101 Switching Protocols')
+              if (upgraded) {
+                sock.write(makeMaskedFrame(0x02, Buffer.from('RFB ', 'ascii')))
+                sock.write(makeMaskedFrame(0x89, Buffer.from('ping', 'ascii')))
+                setTimeout(() => {
+                  if (!sock.destroyed) {
+                    sock.write(makeMaskedFrame(0x80, Buffer.from('003.008\n', 'ascii')))
+                    sentClientVersionEnd = true
+                    maybeSendSecChoice()
+                  }
+                }, 20)
+              }
+            }
+            return
+          }
+          // Inspect WS frames returned by bridge (unmasked server frames).
+          if (chunk.includes(Buffer.from([0x8a, 0x04, 0x70, 0x69, 0x6e, 0x67]))) receivedPong = true
+          if (!sawServerSecTypes && chunk.includes(Buffer.from([0x82, 0x02, 0x01, 0x01]))) {
+            sawServerSecTypes = true
+            maybeSendSecChoice()
+          }
+          if (sentClientSecChoice && chunk.includes(Buffer.from([0x82, 0x04, 0x00, 0x00, 0x00, 0x00]))) {
+            gotSecResultOk = true
+            clearTimeout(guard)
+            sock.destroy()
+            resolveOutcome({ upgraded, receivedPong, closedEarly, gotSecResultOk })
+          }
+        })
+        sock.once('close', () => {
+          if (!gotSecResultOk) {
+            closedEarly = true
+            clearTimeout(guard)
+            resolveOutcome({ upgraded, receivedPong, closedEarly, gotSecResultOk })
+          }
+        })
+        sock.once('error', () => undefined)
+      })
+      assert.equal(splitResult.upgraded, true)
+      assert.equal(splitResult.receivedPong, true, 'interleaved Ping during fragmented RFB version must receive Pong')
+      assert.equal(splitResult.gotSecResultOk, true, 'split RFB 003.008 handshake across fragmented WS frames must complete')
+      assert.equal(splitResult.closedEarly, false)
+
+      await new Promise((r) => setTimeout(r, 20))
       assert.equal(bridge.activeConnectionCount(), 0)
     } finally {
       await bridge.close()

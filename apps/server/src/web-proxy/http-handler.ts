@@ -437,11 +437,27 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
           'access-control-allow-methods',
           'access-control-allow-headers',
         ])
+        const PROTECTED_RESPONSE_HEADERS = new Set([
+          'content-type',
+          'content-length',
+          'content-encoding',
+          'set-cookie',
+          'location',
+          'etag',
+          'last-modified',
+        ])
+        const upstreamConnNominated = parseConnectionNominatedHeaders(upstreamRes.headers['connection'])
         const outHeaders: Record<string, string | string[]> = {}
         for (const [k, v] of Object.entries(upstreamRes.headers)) {
           if (v === undefined) continue
           const lower = k.toLowerCase()
-          if (HOP_BY_HOP_HEADERS.has(lower) || lower === AUTH_REQUIRED_HEADER || lower === WORKSPACE_STATUS_HEADER || STRIPPED_UPSTREAM_RESPONSE_HEADERS.has(lower)) continue
+          if (
+            HOP_BY_HOP_HEADERS.has(lower)
+            || (upstreamConnNominated.has(lower) && !PROTECTED_RESPONSE_HEADERS.has(lower))
+            || lower === AUTH_REQUIRED_HEADER
+            || lower === WORKSPACE_STATUS_HEADER
+            || STRIPPED_UPSTREAM_RESPONSE_HEADERS.has(lower)
+          ) continue
           if (lower === 'set-cookie') {
             const list = Array.isArray(v) ? v : [v]
             const rewritten = list

@@ -569,10 +569,23 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
     }
     const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
     if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
-    if (ws.pending_workspace_kind !== null) {
-      await cancelPendingEscalationForWorkspace(ws.id, 'Cancelled by administrator workspace sleep')
+    const runSleep = async (): Promise<WebWorkspaceRow | undefined> => webProxy.runSerializedForWorkspace(ws.id, async () => {
+      const latest = await webWorkspaceStore.getWorkspace(ws.id)
+      if (latest === undefined) throw new HttpError(404, 'workspace_not_found')
+      if (latest.pending_workspace_kind !== null) {
+        await cancelPendingEscalationForWorkspace(latest.id, 'Cancelled by administrator workspace sleep')
+      }
+      return webProxy.sleepWorkspaceWithinLock(latest)
+    })
+    let updated: WebWorkspaceRow | undefined
+    if (db.withBlockingLock !== undefined) {
+      await db.withBlockingLock(leaderLockId(store.tenantId, `workspace-escalate:${ws.id}`), async () => {
+        updated = await runSleep()
+      })
+    } else {
+      await waitInFlightEscalation(ws.id)
+      updated = await runSleep()
     }
-    const updated = await webProxy.sleepWorkspace(ws)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'workspace.slept', target: ws.id, detail: { userId: ws.user_id } })
     sendJson(ctx.res, 200, updated !== undefined ? webWorkspaceStore.formatWorkspace(updated) : webWorkspaceStore.formatWorkspace(ws))
   })
