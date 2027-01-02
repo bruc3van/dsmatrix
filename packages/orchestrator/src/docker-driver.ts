@@ -15,10 +15,15 @@ import {
   WORKSPACE_ID_RE,
   buildAllowlistedEnvList,
   computeSpecHash as computeSharedSpecHash,
+  decodeDockerLogs,
   defaultWorkspaceVolumeRef,
+  extractDockerContainerLabels,
+  isOwnedDockerContainer,
   isOwnedDockerVolume,
   isOwnedLegacyContainer,
   probeWorkspaceHttpOnce,
+  redactSensitiveLogText,
+  stripControlChars,
   stripWorkspaceIdPrefix,
 } from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus, WorkspaceVolumeInfo } from './types.ts'
@@ -70,59 +75,6 @@ const RECONCILE_VOLUME_UID_SCRIPT = [
   '  chown -R -P -h "${target_uid}:${target_gid}" /data/workspace',
   'fi',
 ].join('\n')
-
-function redactSensitiveLogText(text: string): string {
-  return text
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 [REDACTED]')
-    .replace(/\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{6,}/giu, '[REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu, '[REDACTED]')
-    .replace(
-      /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTHORIZATION|COOKIE|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu,
-      '$1[REDACTED]',
-    )
-    .replace(
-      /("(?:[^"]*(?:token|secret|password|passwd|api_?key|authorization|cookie|credential|private_key)[^"]*)"\s*:\s*)"[^"\r\n]*"/giu,
-      '$1"[REDACTED]"',
-    )
-}
-
-function stripControlChars(text: string): string {
-  let out = ''
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i)
-    if (code === 9 || code === 10 || code === 13 || (code >= 0x20 && code !== 0x7f)) {
-      out += text[i]
-    }
-  }
-  return out
-}
-
-function decodeDockerLogs(buf: Buffer): string {
-  if (buf.byteLength === 0) return ''
-  let offset = 0
-  const parts: string[] = []
-  let framed = true
-  while (offset + 8 <= buf.byteLength) {
-    const streamType = buf[offset]
-    if ((streamType !== 1 && streamType !== 2 && streamType !== 0) || buf[offset + 1] !== 0 || buf[offset + 2] !== 0 || buf[offset + 3] !== 0) {
-      framed = false
-      break
-    }
-    const frameLen = buf.readUInt32BE(offset + 4)
-    offset += 8
-    if (offset + frameLen > buf.byteLength) {
-      parts.push(buf.subarray(offset).toString('utf8'))
-      offset = buf.byteLength
-      break
-    }
-    parts.push(buf.subarray(offset, offset + frameLen).toString('utf8'))
-    offset += frameLen
-  }
-  if (framed && parts.length > 0 && (offset === buf.byteLength || buf.byteLength - offset < 8)) {
-    return parts.join('')
-  }
-  return buf.toString('utf8')
-}
 
 const FORBIDDEN_NETWORKS = new Set([
   'host',
@@ -733,13 +685,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       if (inspectExisting.status === 404 && legacyName !== name) {
         const inspectLegacy = await dockerRequest('GET', `/containers/${encodeURIComponent(legacyName)}/json`, undefined, signal)
         if (inspectLegacy.status === 200) {
-          const legacyData = parseJsonObject(inspectLegacy.body)
-          const legacyConfig = legacyData['Config'] !== null && typeof legacyData['Config'] === 'object'
-            ? legacyData['Config'] as Record<string, unknown>
-            : undefined
-          const legacyLabels = legacyConfig?.['Labels'] !== null && typeof legacyConfig?.['Labels'] === 'object' && !Array.isArray(legacyConfig?.['Labels'])
-            ? legacyConfig['Labels'] as Record<string, unknown>
-            : {}
+          const legacyLabels = extractDockerContainerLabels(parseJsonObject(inspectLegacy.body))
           if (isOwnedLegacyContainer(legacyLabels, req.workspaceId, req.tenantId)) {
             if (typeof legacyLabels['dsmatrix.volume_ref'] === 'string' && legacyLabels['dsmatrix.volume_ref'].startsWith('dsm-ws-')) {
               migratedLegacyVolumeRef = legacyLabels['dsmatrix.volume_ref']
@@ -750,11 +696,14 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       }
       if (inspectExisting.status === 200) {
         const parsed = parseJsonObject(inspectExisting.body)
+        if (!isOwnedDockerContainer(extractDockerContainerLabels(parsed), req.workspaceId, req.tenantId)) {
+          throw new Error(`Refusing to reuse or replace Docker container "${name}": ownership label mismatch`)
+        }
         const existingHash = extractSpecHash(parsed)
         if (existingHash === specHash) {
           const requestedVncPort = req.enableVnc === true ? (req.vncPort ?? 6080) : undefined
           const current = extractContainerStatus(req.workspaceId, parsed, req.volumeRef, requestedVncPort)
-          if (current.status === 'running' && current.internalEndpoint !== undefined) {
+          if (current.status === 'running' && current.internalEndpoint !== undefined && (req.enableVnc !== true || current.vncInternalEndpoint !== undefined)) {
             return current
           }
           try {
@@ -764,8 +713,8 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
             }
             const inspectStarted = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`, undefined, signal)
             const started = extractContainerStatus(req.workspaceId, parseJsonObject(inspectStarted.body), req.volumeRef, requestedVncPort)
-            if (started.internalEndpoint === undefined) {
-              throw new Error('Docker container started without mapped port')
+            if (started.internalEndpoint === undefined || (req.enableVnc === true && started.vncInternalEndpoint === undefined)) {
+              throw new Error('Docker container started without required mapped port')
             }
             await waitUntilReady(name, started.internalEndpoint, req.trustedHost, signal)
             return { ...started, startedAt: Date.now() }
@@ -844,6 +793,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         portBindings[vncPortKey] = [{ HostIp: effectiveBindHost, HostPort: '' }]
       }
       let volumeCreated = false
+      let containerCreated = false
       try {
         if (!volumeExistedBefore) {
           const volCreatePayload: Record<string, unknown> = {
@@ -916,19 +866,27 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         if (createRes.status !== 201) {
           throw new Error(`Docker container create failed (${String(createRes.status)}): ${createRes.body}`)
         }
+        containerCreated = true
         const startRes = await dockerRequest('POST', `/containers/${encodeURIComponent(name)}/start`, undefined, signal)
         if (startRes.status !== 204 && startRes.status !== 304) {
           throw new Error(`Docker container start failed (${String(startRes.status)}): ${startRes.body}`)
         }
         const inspectAfter = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`, undefined, signal)
         const status = extractContainerStatus(req.workspaceId, parseJsonObject(inspectAfter.body), req.volumeRef, enableVnc ? vncPort : undefined)
-        if (status.internalEndpoint === undefined) {
-          throw new Error('Docker container started without mapped port')
+        if (status.internalEndpoint === undefined || (enableVnc && status.vncInternalEndpoint === undefined)) {
+          throw new Error('Docker container started without required mapped port')
         }
         await waitUntilReady(name, status.internalEndpoint, req.trustedHost, signal)
         return { ...status, startedAt: Date.now() }
       } catch (err) {
-        await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`).catch(() => undefined)
+        if (containerCreated) {
+          await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`).catch(() => undefined)
+        } else {
+          const maybeOrphan = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`).catch(() => undefined)
+          if (maybeOrphan !== undefined && maybeOrphan.status === 200 && isOwnedDockerContainer(extractDockerContainerLabels(parseJsonObject(maybeOrphan.body)), req.workspaceId, req.tenantId)) {
+            await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`).catch(() => undefined)
+          }
+        }
         if (volumeCreated) {
           await deleteDockerVolumeWithRetry(req.volumeRef).catch(() => undefined)
         } else if (!volumeExistedBefore) {
@@ -956,17 +914,27 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Invalid workspaceId: ${workspaceId}`)
       }
       const name = dockerContainerNameFor(workspaceId)
-      let res = await dockerRequest('POST', `/containers/${encodeURIComponent(name)}/stop?t=10`)
-      if (res.status === 404) {
-        const legacyName = legacyContainerNameFor(workspaceId)
-        if (legacyName !== name) {
-          res = await dockerRequest('POST', `/containers/${encodeURIComponent(legacyName)}/stop?t=10`)
-        }
+      const legacyName = legacyContainerNameFor(workspaceId)
+      let targetName = name
+      let insp = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
+      if (insp.status === 404 && legacyName !== name) {
+        targetName = legacyName
+        insp = await dockerRequest('GET', `/containers/${encodeURIComponent(legacyName)}/json`)
       }
+      if (insp.status === 404) return { workspaceId, status: 'sleeping', volumeRef: defaultWorkspaceVolumeRef(workspaceId) }
+      if (insp.status !== 200) throw new Error(`Docker stop inspect failed (${String(insp.status)}): ${insp.body}`)
+      const labels = extractDockerContainerLabels(parseJsonObject(insp.body))
+      if (!isOwnedDockerContainer(labels, workspaceId)) {
+        throw new Error(`Refusing to stop Docker container "${targetName}": ownership label mismatch`)
+      }
+      const res = await dockerRequest('POST', `/containers/${encodeURIComponent(targetName)}/stop?t=10`)
       if (res.status !== 204 && res.status !== 304 && res.status !== 404) {
         throw new Error(`Docker stop failed (${String(res.status)}): ${res.body}`)
       }
-      return { workspaceId, status: 'sleeping', volumeRef: defaultWorkspaceVolumeRef(workspaceId) }
+      const volRef = typeof labels['dsmatrix.volume_ref'] === 'string' && labels['dsmatrix.volume_ref'] !== ''
+        ? labels['dsmatrix.volume_ref']
+        : defaultWorkspaceVolumeRef(workspaceId)
+      return { workspaceId, status: 'sleeping', volumeRef: volRef }
     },
 
     async remove(workspaceId: string, opts?: { removeVolume?: boolean; volumeRef?: string }): Promise<void> {
@@ -976,27 +944,26 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       const name = dockerContainerNameFor(workspaceId)
       const legacyName = legacyContainerNameFor(workspaceId)
       let targetVolumeRef = opts?.volumeRef
-      if (opts?.removeVolume === true && targetVolumeRef === undefined) {
-        let insp = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
-        if (insp.status === 404 && legacyName !== name) {
-          insp = await dockerRequest('GET', `/containers/${encodeURIComponent(legacyName)}/json`)
-        }
-        if (insp.status === 200) {
-          const parsed = parseJsonObject(insp.body)
-          const labels = parsed['Config'] !== null && typeof parsed['Config'] === 'object'
-            ? (parsed['Config'] as Record<string, unknown>)['Labels']
-            : undefined
-          if (labels !== null && typeof labels === 'object' && typeof (labels as Record<string, unknown>)['dsmatrix.volume_ref'] === 'string') {
-            targetVolumeRef = String((labels as Record<string, unknown>)['dsmatrix.volume_ref'])
-          }
-        }
+      let targetName = name
+      let insp = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
+      if (insp.status === 404 && legacyName !== name) {
+        targetName = legacyName
+        insp = await dockerRequest('GET', `/containers/${encodeURIComponent(legacyName)}/json`)
       }
-      let res = await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`)
-      if (res.status === 404 && legacyName !== name) {
-        res = await dockerRequest('DELETE', `/containers/${encodeURIComponent(legacyName)}?force=true`)
-      }
-      if (res.status !== 204 && res.status !== 404) {
-        throw new Error(`Docker remove failed (${String(res.status)}): ${res.body}`)
+      if (insp.status === 200) {
+        const labels = extractDockerContainerLabels(parseJsonObject(insp.body))
+        if (!isOwnedDockerContainer(labels, workspaceId)) {
+          throw new Error(`Refusing to remove Docker container "${targetName}": ownership label mismatch`)
+        }
+        if (targetVolumeRef === undefined && typeof labels['dsmatrix.volume_ref'] === 'string') {
+          targetVolumeRef = labels['dsmatrix.volume_ref']
+        }
+        const res = await dockerRequest('DELETE', `/containers/${encodeURIComponent(targetName)}?force=true`)
+        if (res.status !== 204 && res.status !== 404) {
+          throw new Error(`Docker remove failed (${String(res.status)}): ${res.body}`)
+        }
+      } else if (insp.status !== 404) {
+        throw new Error(`Docker remove inspect failed (${String(insp.status)}): ${insp.body}`)
       }
       if (opts?.removeVolume === true && targetVolumeRef !== undefined && VOLUME_REF_RE.test(targetVolumeRef)) {
         const volInspect = await dockerRequest('GET', `/volumes/${encodeURIComponent(targetVolumeRef)}`)
@@ -1035,7 +1002,11 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       if (res.status !== 200) {
         throw new Error(`Docker inspect failed (${String(res.status)}): ${res.body}`)
       }
-      return extractContainerStatus(workspaceId, parseJsonObject(res.body), defaultWorkspaceVolumeRef(workspaceId))
+      const parsed = parseJsonObject(res.body)
+      if (!isOwnedDockerContainer(extractDockerContainerLabels(parsed), workspaceId)) {
+        return null
+      }
+      return extractContainerStatus(workspaceId, parsed, defaultWorkspaceVolumeRef(workspaceId))
     },
 
     async list(): Promise<WorkspaceRuntimeStatus[]> {

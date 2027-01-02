@@ -23,6 +23,7 @@ import {
   buildAllowlistedEnvList,
   computeSpecHash,
   defaultWorkspaceVolumeRef,
+  isOwnedK8sPod,
   stripWorkspaceIdPrefix,
   validateRuntimeClass,
   waitForEndpointReady,
@@ -615,6 +616,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       const pvcName = pvc.pvcName
 
       let shouldCreate = false
+      let podCreated = false
       let runningPod: Record<string, unknown>
       let kubeletReady: boolean
       try {
@@ -622,13 +624,16 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         if (inspectRes.status === 404) {
           if (legacyPodName !== podName) {
             const legacyInspect = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`, undefined, signal)
-            if (legacyInspect.status === 200) {
+            if (legacyInspect.status === 200 && isOwnedK8sPod(parseJsonObject(legacyInspect.body), req.workspaceId, req.tenantId)) {
               await deletePodAndWait(legacyPodName, signal)
             }
           }
           shouldCreate = true
         } else if (inspectRes.status === 200) {
           const existingPod = parseJsonObject(inspectRes.body)
+          if (!isOwnedK8sPod(existingPod, req.workspaceId, req.tenantId)) {
+            throw new Error(`Refusing to reuse or replace Kubernetes Pod ${podName}: ownership label mismatch`)
+          }
           const meta = existingPod['metadata'] !== null && typeof existingPod['metadata'] === 'object'
             ? existingPod['metadata'] as Record<string, unknown>
             : {}
@@ -652,6 +657,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
           if (createRes.status !== 200 && createRes.status !== 201) {
             throw new Error(`Kubernetes Pod create failed (${String(createRes.status)}): ${createRes.body}`)
           }
+          podCreated = true
         }
         const waited = await waitForPodRunning(podName, readyDeadline, signal)
         runningPod = waited.pod
@@ -668,8 +674,13 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         const errMsg = startErr instanceof Error ? startErr.message : String(startErr)
         const shouldCleanupExistingPod = !shouldCreate
           && (errMsg.startsWith('workspace_pod_failed:') || errMsg.startsWith('workspace_pod_start_timeout:') || errMsg.startsWith('workspace_ready_timeout:'))
-        if (shouldCreate || shouldCleanupExistingPod) {
+        if (podCreated || shouldCleanupExistingPod) {
           await deletePodAndWait(podName).catch(() => undefined)
+        } else if (shouldCreate) {
+          const maybePod = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`).catch(() => undefined)
+          if (maybePod !== undefined && maybePod.status === 200 && isOwnedK8sPod(parseJsonObject(maybePod.body), req.workspaceId, req.tenantId)) {
+            await deletePodAndWait(podName).catch(() => undefined)
+          }
         }
         if (pvc.created) {
           await k8sRequest('DELETE', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`).catch(() => undefined)
@@ -707,6 +718,9 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       let volumeRef = defaultWorkspaceVolumeRef(workspaceId)
       if (inspectRes.status === 200) {
         const pod = parseJsonObject(inspectRes.body)
+        if (!isOwnedK8sPod(pod, workspaceId)) {
+          throw new Error(`Refusing to stop Kubernetes Pod ${targetPodName}: ownership label mismatch`)
+        }
         const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
           ? pod['metadata'] as Record<string, unknown>
           : {}
@@ -739,6 +753,9 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       }
       if (inspectRes.status === 200) {
         const pod = parseJsonObject(inspectRes.body)
+        if (!isOwnedK8sPod(pod, workspaceId)) {
+          throw new Error(`Refusing to delete Kubernetes Pod ${targetPodName}: ownership label mismatch`)
+        }
         const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
           ? pod['metadata'] as Record<string, unknown>
           : {}
@@ -790,6 +807,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         throw new Error(`Kubernetes Pod status failed (${String(res.status)}): ${res.body}`)
       }
       const pod = parseJsonObject(res.body)
+      if (!isOwnedK8sPod(pod, workspaceId)) return null
       const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
         ? pod['metadata'] as Record<string, unknown>
         : {}

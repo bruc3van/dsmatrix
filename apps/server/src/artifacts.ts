@@ -6,8 +6,8 @@
 
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { link, lstat, mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { link, lstat, mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { newId, randomToken } from './crypto.ts'
@@ -105,14 +105,42 @@ function blobStorageKey(sha256: string): string {
   return sha256.slice(0, 2) + '/' + sha256
 }
 
+function isPathInsideDir(candidate: string, root: string): boolean {
+  const rel = relative(root, candidate)
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+}
+
 function resolveBlobPath(artifactsDir: string, storageKey: string): string {
   const root = resolve(artifactsDir)
   const full = resolve(root, storageKey)
-  const rel = relative(root, full)
-  if (rel === '' || rel === '..' || rel.startsWith('..' + sep)) {
+  if (!isPathInsideDir(full, root)) {
     throw new HttpError(400, 'invalid_storage_key')
   }
   return full
+}
+
+async function assertShardDirFenced(artifactsDir: string, finalPath: string): Promise<string> {
+  await mkdir(artifactsDir, { recursive: true })
+  const realRoot = await realpath(artifactsDir)
+  const shardDir = dirname(finalPath)
+  if (!isPathInsideDir(shardDir, resolve(artifactsDir))) {
+    throw new HttpError(400, 'invalid_storage_key')
+  }
+  try {
+    const st = await lstat(shardDir)
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new HttpError(400, 'invalid_storage_key', 'artifact shard directory is not a regular directory')
+    }
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
+    if (code !== 'ENOENT') throw err
+    await mkdir(shardDir, { recursive: true })
+  }
+  const realShard = await realpath(shardDir)
+  if (!isPathInsideDir(realShard, realRoot)) {
+    throw new HttpError(400, 'invalid_storage_key', 'artifact shard directory escapes artifacts root')
+  }
+  return realRoot
 }
 
 async function unlinkIfExists(filePath: string): Promise<void> {
@@ -152,8 +180,13 @@ async function upsertArtifactBlobRow(
   }, { isolation: 'read_committed' })
 }
 
-async function placeTempBlobAtFinal(tmpPath: string, finalPath: string, expectedSize: number): Promise<void> {
-  await mkdir(dirname(finalPath), { recursive: true })
+async function placeTempBlobAtFinal(
+  artifactsDir: string,
+  tmpPath: string,
+  finalPath: string,
+  expectedSize: number,
+): Promise<void> {
+  await assertShardDirFenced(artifactsDir, finalPath)
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await link(tmpPath, finalPath)
@@ -162,7 +195,10 @@ async function placeTempBlobAtFinal(tmpPath: string, finalPath: string, expected
       const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
       if (code === 'EEXIST') {
         try {
-          const info = await stat(finalPath)
+          const info = await lstat(finalPath)
+          if (info.isSymbolicLink()) {
+            throw new HttpError(409, 'artifact_blob_symlink_rejected', 'artifact blob target cannot be a symlink')
+          }
           if (info.isFile() && info.size === expectedSize) return
         } catch (statErr) {
           const statCode = typeof statErr === 'object' && statErr !== null && 'code' in statErr ? statErr.code : undefined
@@ -195,9 +231,9 @@ export async function putArtifactBlobFromBuffer(
   await mkdir(artifactsDir, { recursive: true })
   const tmpPath = join(artifactsDir, `.tmp-${randomToken(12)}`)
   try {
-    await writeFile(tmpPath, data, { mode: 0o600 })
+    await writeFile(tmpPath, data, { flag: 'wx', mode: 0o600 })
     const deduplicated = await upsertArtifactBlobRow(db, tenantId, sha256, data.byteLength, storageKey, now)
-    await placeTempBlobAtFinal(tmpPath, finalPath, data.byteLength)
+    await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, data.byteLength)
     return { sha256, sizeBytes: data.byteLength, storageKey, deduplicated }
   } finally {
     await unlinkIfExists(tmpPath).catch(() => undefined)
@@ -223,7 +259,7 @@ export async function putArtifactBlobFromStream(
   const hasher = createHash('sha256')
   let totalBytes = 0
   try {
-    const writer = createWriteStream(tmpPath, { mode: 0o600 })
+    const writer = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
     const meterHash = new Transform({
       transform(chunk: Buffer | string, _encoding, callback) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -244,7 +280,7 @@ export async function putArtifactBlobFromStream(
     const storageKey = blobStorageKey(sha256)
     const finalPath = resolveBlobPath(artifactsDir, storageKey)
     const deduplicated = await upsertArtifactBlobRow(db, tenantId, sha256, totalBytes, storageKey, now)
-    await placeTempBlobAtFinal(tmpPath, finalPath, totalBytes)
+    await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, totalBytes)
     return { sha256, sizeBytes: totalBytes, storageKey, deduplicated }
   } finally {
     await unlinkIfExists(tmpPath).catch(() => undefined)
@@ -260,12 +296,16 @@ export async function recordRunArtifact(
     blob: StoredArtifactBlob
     mimeType?: string
     now?: number
+    beforeRecordInTx?: (tx: Db, now: number) => Promise<void>
   },
 ): Promise<TaskRunArtifactRecord> {
   const relPath = normalizeArtifactRelPath(input.relPath)
   const mimeType = inferArtifactMimeType(relPath, input.mimeType)
   const now = input.now ?? Date.now()
   return retryTransaction(db, async (tx) => {
+    if (input.beforeRecordInTx !== undefined) {
+      await input.beforeRecordInTx(tx, now)
+    }
     const existing = await tx.get<TaskRunArtifactRecord>(
       'SELECT * FROM task_run_artifacts WHERE tenant_id = $1 AND run_id = $2 AND rel_path = $3',
       [tenantId, input.runId, relPath],
@@ -335,9 +375,14 @@ export async function openArtifactStream(
   if (row === undefined) return undefined
   const fullPath = resolveBlobPath(artifactsDir, row.storage_key)
   try {
+    const realRoot = await realpath(artifactsDir)
+    const shardInfo = await lstat(dirname(fullPath))
+    if (shardInfo.isSymbolicLink() || !shardInfo.isDirectory()) return undefined
     const info = await lstat(fullPath)
     if (info.isSymbolicLink() || !info.isFile()) return undefined
-    return { stream: createReadStream(fullPath), sizeBytes: info.size, storageKey: row.storage_key }
+    const realFile = await realpath(fullPath)
+    if (!isPathInsideDir(realFile, realRoot)) return undefined
+    return { stream: createReadStream(realFile), sizeBytes: info.size, storageKey: row.storage_key }
   } catch (err) {
     const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
     if (code === 'ENOENT') return undefined
@@ -475,9 +520,19 @@ export async function runAutomationRetention(
           [orphan.storage_key],
         )
         if (stillAnyTenant === undefined) {
-          await unlinkIfExists(resolveBlobPath(artifactsDir, orphan.storage_key)).catch((err: unknown) => {
-            console.warn('[artifacts] failed to unlink orphan blob', orphan.storage_key, err)
-          })
+          const orphanPath = resolveBlobPath(artifactsDir, orphan.storage_key)
+          await lstat(dirname(orphanPath))
+            .then(async (shardSt) => {
+              if (!shardSt.isSymbolicLink() && shardSt.isDirectory()) {
+                await unlinkIfExists(orphanPath)
+              }
+            })
+            .catch((err: unknown) => {
+              const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
+              if (code !== 'ENOENT') {
+                console.warn('[artifacts] failed to unlink orphan blob', orphan.storage_key, err)
+              }
+            })
         }
         deletedBlobs += 1
       }

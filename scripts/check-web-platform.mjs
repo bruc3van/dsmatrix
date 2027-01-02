@@ -10,6 +10,7 @@ import { registerWorkspaceHostTests } from './checks/web-platform/workspace-host
 import { registerTieringAndBrowserPoolTests } from './checks/web-platform/tiering-and-browser-pool.mjs'
 import { registerReclamationAndProxyTests } from './checks/web-platform/reclamation-and-proxy.mjs'
 import { registerRegressionsTests } from './checks/web-platform/regressions.mjs'
+import { registerWebPlatformAuditHardeningTests } from './checks/web-platform/audit-hardening.mjs'
 
 export const WEB_PLATFORM_SECTIONS = [
   'orchestrator-drivers',
@@ -30,6 +31,9 @@ if (listSections) {
     if (sections.has('workspace-host')) registerWorkspaceHostTests()
     if (sections.has('tiering-and-browser-pool')) registerTieringAndBrowserPoolTests()
     if (sections.has('reclamation-and-proxy')) registerReclamationAndProxyTests()
-    if (sections.has('regressions')) registerRegressionsTests()
+    if (sections.has('regressions')) {
+      registerRegressionsTests()
+      registerWebPlatformAuditHardeningTests()
+    }
   })
 }

@@ -307,7 +307,27 @@ export function createAutomationRunsLifecycleOps(
     mimeType?: string,
   ): Promise<TaskRunArtifactRecord> {
     await requireActiveLease(runId, holderInput, leaseToken)
-    return recordRunArtifact(db, tenantId, { runId, relPath, blob, mimeType })
+    const holder = normalizeLeaseHolder(holderInput)
+    const holderCol = holder.kind === 'runner' ? 'runner_id = $4' : 'device_id = $4 AND runner_id IS NULL'
+    return recordRunArtifact(db, tenantId, {
+      runId,
+      relPath,
+      blob,
+      mimeType,
+      beforeRecordInTx: async (tx, txNow) => {
+        const locked = await tx.run(
+          `UPDATE task_runs
+           SET lease_heartbeat_at = lease_heartbeat_at
+           WHERE tenant_id = $1 AND id = $2 AND lease_token = $3 AND ${holderCol}
+             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+             AND lease_expires_at > $5`,
+          [tenantId, runId, leaseToken as string, holder.id, txNow],
+        )
+        if (locked !== 1) {
+          throw new HttpError(409, 'lease_expired_or_mismatch', 'run lease expired or does not match')
+        }
+      },
+    })
   }
 
   async function completeRun(
@@ -414,7 +434,8 @@ export function createAutomationRunsLifecycleOps(
                gateway_key_hash = NULL,
                gateway_key_sealed = CASE WHEN $16 = 1 THEN gateway_key_sealed ELSE NULL END
            WHERE tenant_id = $12 AND id = $13 AND lease_token = $14 AND ${holderCol}
-             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')${cancelGuard}`,
+             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+             AND lease_expires_at > $17${cancelGuard}`,
           [
             targetStatus,
             body.dshSessionId ?? null,
@@ -432,6 +453,7 @@ export function createAutomationRunsLifecycleOps(
             leaseToken as string,
             holder.id,
             keepSealedForLitellm ? 1 : 0,
+            now,
           ],
         )
       }

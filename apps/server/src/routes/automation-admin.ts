@@ -422,6 +422,44 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
     })
   })
 
+  const mutateWorkspaceTierOrLock = async (
+    wsId: string,
+    opts: { nextKind?: WebWorkspaceKind; nextLock?: boolean },
+  ): Promise<WebWorkspaceRow> => {
+    const applyPatch = async (): Promise<WebWorkspaceRow> => webProxy.runSerializedForWorkspace(wsId, async () => {
+      const latest = await webWorkspaceStore.getWorkspace(wsId)
+      if (latest === undefined) throw new HttpError(404, 'workspace_not_found')
+      if (latest.pending_workspace_kind !== null && (opts.nextLock === true || opts.nextKind !== undefined)) {
+        await cancelPendingEscalationForWorkspace(latest.id, 'Cancelled by administrator workspace tier update')
+      }
+      if (opts.nextKind !== undefined && latest.workspace_kind !== opts.nextKind && latest.status !== 'sleeping') {
+        await webProxy.sleepWorkspaceWithinLock(latest)
+      }
+      const patch: Parameters<WebWorkspaceStore['updateWorkspace']>[1] = {
+        ...(opts.nextKind !== undefined
+          ? {
+              workspaceKind: opts.nextKind,
+              memoryLimitBytes: resolveWorkspaceTierSpec(config, opts.nextKind).memoryLimitBytes,
+              lastGuiActiveAt: null,
+              vncInternalEndpoint: null,
+            }
+          : {}),
+        ...(opts.nextLock !== undefined ? { kindLockedByAdmin: opts.nextLock } : {}),
+      }
+      return (await webWorkspaceStore.updateWorkspace(latest.id, patch)) ?? latest
+    })
+    let updated!: WebWorkspaceRow
+    if (db.withBlockingLock !== undefined) {
+      await db.withBlockingLock(leaderLockId(store.tenantId, `workspace-escalate:${wsId}`), async () => {
+        updated = await applyPatch()
+      })
+    } else {
+      await waitInFlightEscalation(wsId)
+      updated = await applyPatch()
+    }
+    return updated
+  }
+
   router.post('/admin/api/workspaces', async (ctx) => {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
@@ -444,16 +482,8 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
         memoryLimitBytes: tierSpec.memoryLimitBytes,
         workspaceKind: kindRaw,
       })
-    } else if (ws.workspace_kind !== kindRaw) {
-      if (ws.status === 'running' || ws.status === 'starting') {
-        await webProxy.sleepWorkspace(ws)
-      }
-      ws = (await webWorkspaceStore.updateWorkspace(ws.id, {
-        workspaceKind: kindRaw,
-        memoryLimitBytes: tierSpec.memoryLimitBytes,
-        lastGuiActiveAt: null,
-        vncInternalEndpoint: null,
-      })) ?? ws
+    } else if (ws.workspace_kind !== kindRaw || ws.pending_workspace_kind !== null) {
+      ws = await mutateWorkspaceTierOrLock(ws.id, { nextKind: kindRaw })
     }
     await store.audit({
       actorType: 'admin',
@@ -492,37 +522,10 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
       }
       nextLock = body['kindLockedByAdmin']
     }
-    const applyPatch = async (): Promise<WebWorkspaceRow> => webProxy.runSerializedForWorkspace(ws.id, async () => {
-      const latest = await webWorkspaceStore.getWorkspace(ws.id)
-      if (latest === undefined) throw new HttpError(404, 'workspace_not_found')
-      if (latest.pending_workspace_kind !== null && (nextLock === true || nextKind !== undefined)) {
-        await cancelPendingEscalationForWorkspace(latest.id, 'Cancelled by administrator workspace tier update')
-      }
-      if (nextKind !== undefined && latest.workspace_kind !== nextKind && latest.status !== 'sleeping') {
-        await webProxy.sleepWorkspaceWithinLock(latest)
-      }
-      const patch: Parameters<WebWorkspaceStore['updateWorkspace']>[1] = {
-        ...(nextKind !== undefined
-          ? {
-              workspaceKind: nextKind,
-              memoryLimitBytes: resolveWorkspaceTierSpec(config, nextKind).memoryLimitBytes,
-              lastGuiActiveAt: null,
-              vncInternalEndpoint: null,
-            }
-          : {}),
-        ...(nextLock !== undefined ? { kindLockedByAdmin: nextLock } : {}),
-      }
-      return (await webWorkspaceStore.updateWorkspace(latest.id, patch)) ?? latest
+    const updated = await mutateWorkspaceTierOrLock(ws.id, {
+      ...(nextKind !== undefined ? { nextKind } : {}),
+      ...(nextLock !== undefined ? { nextLock } : {}),
     })
-    let updated!: WebWorkspaceRow
-    if (db.withBlockingLock !== undefined) {
-      await db.withBlockingLock(leaderLockId(store.tenantId, `workspace-escalate:${ws.id}`), async () => {
-        updated = await applyPatch()
-      })
-    } else {
-      await waitInFlightEscalation(ws.id)
-      updated = await applyPatch()
-    }
     if (nextKind !== undefined) {
       await store.audit({
         actorType: 'admin',

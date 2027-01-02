@@ -1,4 +1,5 @@
 import { registerReviewRc14AutomationTests } from './review-rc14-regressions.mjs'
+import { registerAutomationAuditHardeningTests } from './audit-hardening.mjs'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -180,4 +181,5 @@ export function registerDepartmentMissingTests({ reqJson }) {
   })
 
   registerReviewRc14AutomationTests()
+  registerAutomationAuditHardeningTests({ reqJson })
 }

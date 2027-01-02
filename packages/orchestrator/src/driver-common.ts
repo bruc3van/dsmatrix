@@ -222,7 +222,106 @@ export function isOwnedLegacyContainer(labels: Record<string, unknown>, workspac
   return labels['dsmatrix.managed'] === '1' && labels['dsmatrix.workspace_id'] === workspaceId && (legacyTenant === undefined || legacyTenant === tenantId)
 }
 
+export function extractDockerContainerLabels(inspectData: Record<string, unknown>): Record<string, unknown> {
+  const cfg = inspectData['Config'] !== null && typeof inspectData['Config'] === 'object'
+    ? inspectData['Config'] as Record<string, unknown>
+    : undefined
+  return cfg?.['Labels'] !== null && typeof cfg?.['Labels'] === 'object' && !Array.isArray(cfg?.['Labels'])
+    ? cfg['Labels'] as Record<string, unknown>
+    : {}
+}
+
+export function isOwnedDockerContainer(
+  labels: Record<string, unknown>,
+  workspaceId: string,
+  tenantId?: string,
+): boolean {
+  if (labels['dsmatrix.managed'] !== '1' || labels['dsmatrix.workspace_id'] !== workspaceId) return false
+  const labelTenant = typeof labels['dsmatrix.tenant_id'] === 'string' && labels['dsmatrix.tenant_id'] !== ''
+    ? labels['dsmatrix.tenant_id']
+    : undefined
+  if (tenantId !== undefined && labelTenant !== undefined && labelTenant !== tenantId) return false
+  return true
+}
+
+export function isOwnedK8sPod(
+  pod: Record<string, unknown>,
+  workspaceId: string,
+  tenantId?: string,
+): boolean {
+  const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
+    ? pod['metadata'] as Record<string, unknown>
+    : {}
+  const labels = meta['labels'] !== null && typeof meta['labels'] === 'object' && !Array.isArray(meta['labels'])
+    ? meta['labels'] as Record<string, unknown>
+    : {}
+  if (labels['app.kubernetes.io/managed-by'] !== 'dsmatrix-orchestrator' || labels['dsmatrix.app/workspace-id'] !== workspaceId) {
+    return false
+  }
+  const annotations = meta['annotations'] !== null && typeof meta['annotations'] === 'object' && !Array.isArray(meta['annotations'])
+    ? meta['annotations'] as Record<string, unknown>
+    : {}
+  const annTenant = typeof annotations['dsmatrix.app/tenant-id'] === 'string' && annotations['dsmatrix.app/tenant-id'] !== ''
+    ? annotations['dsmatrix.app/tenant-id']
+    : undefined
+  if (tenantId !== undefined && annTenant !== undefined && annTenant !== tenantId) return false
+  return true
+}
+
 export function isOwnedDockerVolume(volumeRef: string, labels: Record<string, unknown>, workspaceId: string): boolean {
   const managedOk = volumeRef.startsWith('dsm-ws-') ? (labels['dsmatrix.managed'] === undefined || labels['dsmatrix.managed'] === '1') : labels['dsmatrix.managed'] === '1'
   return managedOk && labels['dsmatrix.workspace_id'] === workspaceId
+}
+
+export function redactSensitiveLogText(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 [REDACTED]')
+    .replace(/\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{6,}/giu, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu, '[REDACTED]')
+    .replace(
+      /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTHORIZATION|COOKIE|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /("(?:[^"]*(?:token|secret|password|passwd|api_?key|authorization|cookie|credential|private_key)[^"]*)"\s*:\s*)"[^"\r\n]*"/giu,
+      '$1"[REDACTED]"',
+    )
+}
+
+export function stripControlChars(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 9 || code === 10 || code === 13 || (code >= 0x20 && code !== 0x7f)) {
+      out += text[i]
+    }
+  }
+  return out
+}
+
+export function decodeDockerLogs(buf: Buffer): string {
+  if (buf.byteLength === 0) return ''
+  let offset = 0
+  const parts: string[] = []
+  let framed = true
+  while (offset + 8 <= buf.byteLength) {
+    const streamType = buf[offset]
+    if ((streamType !== 1 && streamType !== 2 && streamType !== 0) || buf[offset + 1] !== 0 || buf[offset + 2] !== 0 || buf[offset + 3] !== 0) {
+      framed = false
+      break
+    }
+    const frameLen = buf.readUInt32BE(offset + 4)
+    offset += 8
+    if (offset + frameLen > buf.byteLength) {
+      parts.push(buf.subarray(offset).toString('utf8'))
+      offset = buf.byteLength
+      break
+    }
+    parts.push(buf.subarray(offset, offset + frameLen).toString('utf8'))
+    offset += frameLen
+  }
+  if (framed && parts.length > 0 && (offset === buf.byteLength || buf.byteLength - offset < 8)) {
+    return parts.join('')
+  }
+  return buf.toString('utf8')
 }

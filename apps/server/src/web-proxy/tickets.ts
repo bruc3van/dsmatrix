@@ -36,11 +36,24 @@ export const HOP_BY_HOP_HEADERS = new Set([
   'keep-alive',
   'proxy-authenticate',
   'proxy-authorization',
+  'proxy-connection',
   'te',
+  'trailer',
   'trailers',
   'transfer-encoding',
   'upgrade',
 ])
+
+export function parseConnectionNominatedHeaders(raw: string | string[] | undefined): Set<string> {
+  const out = new Set<string>()
+  if (raw === undefined) return out
+  const joined = Array.isArray(raw) ? raw.join(',') : raw
+  for (const part of joined.split(',')) {
+    const name = part.trim().toLowerCase()
+    if (name !== '') out.add(name)
+  }
+  return out
+}
 
 export interface WorkspaceTicketPayload {
   v: 1
@@ -230,6 +243,7 @@ export interface ActiveTunnel {
   readonly workspaceId: string
   readonly approvalId?: string
   readonly kind?: 'app' | 'vnc'
+  readonly authKind?: 'web' | 'ticket' | 'admin'
   readonly clientSocket: Duplex
   upstreamSocket: Duplex | null
   lastSessionTouchAt?: number

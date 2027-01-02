@@ -429,8 +429,9 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
                lease_heartbeat_at = $2,
                dsh_session_id = COALESCE($3, dsh_session_id)
            WHERE tenant_id = $4 AND id = $5 AND lease_token = $6 AND ${holder.kind === 'runner' ? 'runner_id = $7' : 'device_id = $7 AND runner_id IS NULL'}
-             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
-          [nextExpires, now, patch?.dshSessionId ?? null, tenantId, runId, leaseToken as string, holder.id],
+             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+             AND lease_expires_at > $8`,
+          [nextExpires, now, patch?.dshSessionId ?? null, tenantId, runId, leaseToken as string, holder.id, now],
         )
       : await db.run(
           `UPDATE task_runs
@@ -439,8 +440,9 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
                lease_heartbeat_at = $3,
                dsh_session_id = COALESCE($4, dsh_session_id)
            WHERE tenant_id = $5 AND id = $6 AND lease_token = $7 AND ${holder.kind === 'runner' ? 'runner_id = $8' : 'device_id = $8 AND runner_id IS NULL'}
-             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
-          [patch.status, nextExpires, now, patch.dshSessionId ?? null, tenantId, runId, leaseToken as string, holder.id],
+             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+             AND lease_expires_at > $9`,
+          [patch.status, nextExpires, now, patch.dshSessionId ?? null, tenantId, runId, leaseToken as string, holder.id, now],
         )
     if (updated !== 1) throw new HttpError(409, 'lease_expired_or_mismatch', 'lease lost during heartbeat')
     const latest = await db.get<{ cancelled: number }>(

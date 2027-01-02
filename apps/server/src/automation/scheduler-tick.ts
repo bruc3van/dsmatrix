@@ -39,6 +39,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
       [tenantId, now],
     )
     for (const job of dueJobs) {
+      const expectedScheduleVersion = Number(job.schedule_version ?? 1)
       try {
         const nextAt = computeNextRunAfterFire(job.schedule_kind, job.schedule_expr, job.time_zone, now)
         const outcome = await retryTransaction(db, async (tx) => {
@@ -48,8 +49,8 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           )
           if (ownerRow?.status !== 'active') {
             await tx.run(
-              'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
-              [now, tenantId, job.id, job.next_run_at],
+              'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4 AND schedule_version = $5',
+              [now, tenantId, job.id, job.next_run_at, expectedScheduleVersion],
             )
             return 'skip' as const
           }
@@ -61,8 +62,8 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
             if (Number(active?.n ?? 0) >= job.max_concurrency) {
               const nextEnabled = nextAt === null ? 0 : 1
               const skippedClaim = await tx.run(
-                'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, schedule_version = schedule_version + 1, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
-                [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at],
+                'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, schedule_version = schedule_version + 1, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6 AND schedule_version = $7',
+                [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at, expectedScheduleVersion],
               )
               if (skippedClaim !== 1) return 'race' as const
               await appendAuditInTransaction(tx, tenantId, {
@@ -76,8 +77,8 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           }
           const nextEnabled = nextAt === null ? 0 : 1
           const claimed = await tx.run(
-            'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, last_run_at = $3, schedule_version = schedule_version + 1, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
-            [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at],
+            'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, last_run_at = $3, schedule_version = schedule_version + 1, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6 AND schedule_version = $7',
+            [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at, expectedScheduleVersion],
           )
           if (claimed !== 1) return 'race' as const
           const runId = newId('run')
@@ -128,8 +129,8 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           if (failures >= 5) {
             const disabled = await retryTransaction(db, async (tx) => {
               const updated = await tx.run(
-                'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
-                [now, tenantId, job.id, job.next_run_at],
+                'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4 AND schedule_version = $5',
+                [now, tenantId, job.id, job.next_run_at, expectedScheduleVersion],
               )
               if (updated === 1) {
                 await appendAuditInTransaction(tx, tenantId, {
@@ -145,8 +146,8 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           } else {
             const backoffMs = Math.min(3_600_000, 60_000 * (2 ** (failures - 1)))
             await db.run(
-              'UPDATE scheduled_jobs SET next_run_at = $1, schedule_version = schedule_version + 1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND next_run_at = $5',
-              [now + backoffMs, now, tenantId, job.id, job.next_run_at],
+              'UPDATE scheduled_jobs SET next_run_at = $1, schedule_version = schedule_version + 1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND next_run_at = $5 AND schedule_version = $6',
+              [now + backoffMs, now, tenantId, job.id, job.next_run_at, expectedScheduleVersion],
             )
           }
         } catch (_backoffErr) {
@@ -160,7 +161,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
       `SELECT * FROM task_runs
        WHERE tenant_id = $1
          AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
-         AND ((lease_expires_at IS NOT NULL AND lease_expires_at < $2) OR (cancelled = 1 AND lease_expires_at IS NULL))
+         AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= $2) OR (cancelled = 1 AND lease_expires_at IS NULL))
        LIMIT 50`,
       [tenantId, now],
     )
@@ -178,7 +179,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
              SET lease_token = $1, lease_expires_at = $2
              WHERE tenant_id = $3 AND id = $4 AND lease_token = $5 AND cancelled = 0
                AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
-               AND lease_expires_at < $6`,
+               AND lease_expires_at <= $6`,
             [reclaimToken, holdUntil, tenantId, zombie.id, zombie.lease_token, now],
           )
           if (held !== 1) continue
@@ -193,13 +194,32 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
             [now, tenantId, zombie.id, reclaimToken],
           )
           if (requeued !== 1) {
-            await db.run(
+            const cancelledUpdated = await db.run(
               `UPDATE task_runs
                SET status = 'cancelled', cancelled = 1, error_summary = COALESCE(error_summary, 'cancelled'),
                    runner_id = NULL, lease_token = NULL, lease_expires_at = NULL, finished_at = COALESCE(finished_at, $1)
                WHERE tenant_id = $2 AND id = $3 AND lease_token = $4`,
               [now, tenantId, zombie.id, reclaimToken],
             )
+            if (cancelledUpdated === 1) {
+              const usage = await summarizeRunUsage(zombie.id)
+              await db.run(
+                `UPDATE task_runs
+                 SET input_tokens = $1, cache_read_tokens = $2, output_tokens = $3, cost_micros = $4, mcp_calls = $5
+                 WHERE tenant_id = $6 AND id = $7`,
+                [usage.inputTokens, usage.cacheReadTokens, usage.outputTokens, usage.costMicros, usage.mcpCalls, tenantId, zombie.id],
+              )
+              if (zombie.job_id !== null) {
+                await updateJobLastRunStatus(db, zombie.job_id, zombie, 'cancelled', now)
+              }
+              await store.audit({
+                actorType: 'system',
+                action: 'run.cancelled',
+                target: zombie.id,
+                detail: { attempt: zombie.attempt, maxAttempts: zombie.max_attempts, status: 'cancelled' },
+              })
+              emitRunTerminal(await getRun(zombie.id))
+            }
             continue
           }
           reclaimed += 1
@@ -219,7 +239,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
                      runner_id = NULL, lease_token = NULL, lease_expires_at = NULL, finished_at = $4
                  WHERE tenant_id = $5 AND id = $6 AND lease_token = $7
                    AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
-                   AND lease_expires_at < $8`,
+                   AND lease_expires_at <= $8`,
                 [finalStatus, isCancelled ? 0 : 1, isCancelled ? 'cancelled' : 'lease_expired', now, tenantId, zombie.id, zombie.lease_token, now],
               )
             : await db.run(
