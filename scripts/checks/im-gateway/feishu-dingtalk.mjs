@@ -192,6 +192,7 @@ export function registerFeishuDingtalkTests(sharedServerSecret) {
           }
         }
       })
+      socket.on('error', () => feishuState.wsSockets.delete(socket))
       socket.on('close', () => feishuState.wsSockets.delete(socket))
     })
     await new Promise((r) => feishuServer.listen(0, '127.0.0.1', r))
@@ -506,6 +507,7 @@ export function registerFeishuDingtalkTests(sharedServerSecret) {
         },
       }), 'utf8')
       for (const sock of feishuState.wsSockets) {
+        if (sock.destroyed || !sock.writable || sock.writableEnded) continue
         sock.write(encodeWsBinaryFrame(encodePbFrame({
           seqId: 10,
           logId: 10,
@@ -536,6 +538,7 @@ export function registerFeishuDingtalkTests(sharedServerSecret) {
       }), 'utf8')
       const splitIdx = Math.floor(fsMsgPayload.length / 2)
       for (const sock of feishuState.wsSockets) {
+        if (sock.destroyed || !sock.writable || sock.writableEnded) continue
         sock.write(encodeWsBinaryFrame(encodePbFrame({
           seqId: 1, logId: 1, service: 7, method: 1,
           headers: [{ key: 'type', value: 'event' }, { key: 'message_id', value: 'pb_m_1' }, { key: 'sum', value: '2' }, { key: 'seq', value: '0' }],

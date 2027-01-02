@@ -494,6 +494,10 @@ export function registerWechatCdnAndBarriersTests(sharedServerSecret) {
       await app.imOutbound.notifyRunTerminal(finishedWxRun)
 
       // Verify exactly 1 image_item (validPng) and 1 file_item (long-report.md) sent; blocked artifacts never sent.
+      await waitFor(
+        () => wxState.sendMessages.filter((m) => m.msg.item_list.some((it) => it.type === 2 || it.type === 4)).length === 2,
+        'WeChat terminal PNG + MD attachments delivered',
+      )
       const mediaMsgs = wxState.sendMessages.filter((m) => m.msg.item_list.some((it) => it.type === 2 || it.type === 4))
       assert.equal(mediaMsgs.length, 2, `expected only valid PNG + valid MD attachments (got ${String(mediaMsgs.length)})`)
       const imgMsg = mediaMsgs.find((m) => m.msg.item_list[0].type === 2)
