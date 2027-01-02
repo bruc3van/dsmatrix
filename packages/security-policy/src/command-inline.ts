@@ -54,8 +54,16 @@ export function decodeAnsiCSingleQuoted(command: string, startIndex: number): { 
         const hex = (esc === 'u' ? /^[0-9a-fA-F]{1,4}/u : /^[0-9a-fA-F]{1,8}/u).exec(command.slice(i + 2))?.[0]
         if (hex !== undefined) {
           const cp = Number.parseInt(hex, 16)
-          if (cp <= 0x10ffff) out += String.fromCodePoint(cp)
+          out += cp <= 0x10ffff ? String.fromCodePoint(cp) : '\ufffd'
           i += 2 + hex.length
+          continue
+        }
+      } else if (esc === 'c' && i + 2 < command.length) {
+        const ctrlCh = command.charAt(i + 2)
+        if (ctrlCh !== "'") {
+          const code = ctrlCh.charCodeAt(0)
+          out += String.fromCharCode(code === 0x3f ? 0x7f : code & 0x1f)
+          i += ctrlCh === '\\' && command[i + 3] === '\\' ? 4 : 3
           continue
         }
       } else if (/[0-7]/u.test(esc)) {
@@ -233,14 +241,16 @@ export function isPassthroughPipeFilter(cmd: string, args: readonly InlineShellT
   return false
 }
 
-const XARGS_VALUE_FLAGS = new Set([
-  '-I', '-J', '-n', '-L', '-P', '-s', '-d', '-E', '-a', '-R', '-S',
+const XARGS_LONG_VALUE_FLAGS = new Set([
   '--max-args', '--max-lines', '--max-procs', '--max-chars',
   '--delimiter', '--arg-file', '--process-slot-var',
 ])
+const XARGS_SHORT_REQUIRED_VALUE_CHARS = new Set(['n', 'L', 'P', 's', 'd', 'E', 'a', 'R', 'S'])
+const XARGS_SHORT_OPTIONAL_ATTACHED_CHARS = new Set(['e', 'l'])
 
 const XARGS_DESTRUCTIVE_CMDS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'remove-item', 'ri', 'del', 'rd'])
-const WRAPPER_ENV_VALUE_FLAGS = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string'])
+const WRAPPER_ENV_LONG_VALUE_FLAGS = new Set(['--unset', '--chdir', '--split-string'])
+const WRAPPER_ENV_SHORT_VALUE_CHARS = new Set(['u', 'C', 'S'])
 const WRAPPER_SUDO_VALUE_FLAGS = new Set([
   '-u', '--user', '-g', '--group', '-C', '--close-from', '-D', '--chdir',
   '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type',
@@ -249,6 +259,20 @@ const WRAPPER_SUDO_VALUE_FLAGS = new Set([
 
 function isSimpleEnvAssignment(tok: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)
+}
+
+function advanceEnvFlagCluster(token: string, nextToken: string | undefined): { consume: 1 | 2; chdir?: string; split?: string } {
+  for (let j = 1; j < token.length; j += 1) {
+    const ch = token.charAt(j)
+    if (!WRAPPER_ENV_SHORT_VALUE_CHARS.has(ch)) continue
+    const attached = token.slice(j + 1)
+    const val = attached !== '' ? attached : nextToken
+    const consume: 1 | 2 = attached !== '' ? 1 : 2
+    if (ch === 'C') return val !== undefined && val !== '' ? { consume, chdir: val } : { consume }
+    if (ch === 'S') return val !== undefined ? { consume, split: val } : { consume }
+    return { consume }
+  }
+  return { consume: 1 }
 }
 
 function unwrapSubcommandTokens(tokens: readonly string[]): { readonly cmd: string; readonly args: string[] } {
@@ -260,12 +284,32 @@ function unwrapSubcommandTokens(tokens: readonly string[]): { readonly cmd: stri
     const first = normalizeCmdBasename(firstRaw)
     if (first === 'env') {
       idx += 1
+      let pendingSplit: string | undefined
       while (idx < tokens.length) {
         const val = tokens[idx] ?? ''
         if (val === '--') { idx += 1; break }
-        if (WRAPPER_ENV_VALUE_FLAGS.has(val)) { idx += 2; continue }
+        if (WRAPPER_ENV_LONG_VALUE_FLAGS.has(val)) {
+          if (val === '--split-string') pendingSplit = tokens[idx + 1]
+          idx += 2
+          continue
+        }
+        if (val.startsWith('--split-string=')) {
+          pendingSplit = val.slice('--split-string='.length)
+          idx += 1
+          continue
+        }
+        if (val.startsWith('-') && !val.startsWith('--') && val.length > 1) {
+          const step = advanceEnvFlagCluster(val, tokens[idx + 1])
+          if (step.split !== undefined) pendingSplit = step.split
+          idx += step.consume
+          continue
+        }
         if (val.startsWith('-') || isSimpleEnvAssignment(val)) { idx += 1; continue }
         break
+      }
+      if (pendingSplit !== undefined) {
+        const splitTokens = pendingSplit.trim().split(/\s+/u).filter(Boolean)
+        return unwrapSubcommandTokens([...splitTokens, ...tokens.slice(idx)])
       }
       continue
     }
@@ -347,28 +391,7 @@ export function extractXargsPlan(
       i += 1
       break
     }
-    if (!flag.startsWith('-')) break
-    if (flag === '-I' || flag === '-J' || /^-[0a-zA-Z]*[IJ]$/u.test(flag)) {
-      replaceToken = args[i + 1]?.value ?? '{}'
-      i += 2
-      continue
-    }
-    const combinedReplace = /^-[0a-zA-Z]*[IJ](.+)$/u.exec(flag)
-    if (combinedReplace !== null && combinedReplace[1] !== undefined) {
-      replaceToken = combinedReplace[1]
-      i += 1
-      continue
-    }
-    if (flag === '-i') {
-      replaceToken = '{}'
-      i += 1
-      continue
-    }
-    if (flag.startsWith('-i') && flag.length > 2) {
-      replaceToken = flag.slice(2)
-      i += 1
-      continue
-    }
+    if (!flag.startsWith('-') || flag === '-') break
     if (flag === '--replace') {
       replaceToken = '{}'
       i += 1
@@ -379,11 +402,43 @@ export function extractXargsPlan(
       i += 1
       continue
     }
-    if (XARGS_VALUE_FLAGS.has(flag) || /^-[0a-zA-Z]*[nLPsdEaRS]$/u.test(flag)) {
+    if (XARGS_LONG_VALUE_FLAGS.has(flag)) {
       i += 2
       continue
     }
-    i += 1
+    if (flag.startsWith('--')) {
+      i += 1
+      continue
+    }
+    // Parse POSIX/GNU short flag clusters left-to-right so attached args (e.g. -0en, -0in, -0da, -0n1I%)
+    // never misclassify or consume the following command token.
+    let consumedNext = false
+    for (let j = 1; j < flag.length; j += 1) {
+      const ch = flag.charAt(j)
+      if (ch === 'I' || ch === 'J') {
+        const attached = flag.slice(j + 1)
+        if (attached !== '') {
+          replaceToken = attached
+        } else {
+          replaceToken = args[i + 1]?.value ?? '{}'
+          consumedNext = true
+        }
+        break
+      }
+      if (ch === 'i') {
+        const attached = flag.slice(j + 1)
+        replaceToken = attached !== '' ? attached : '{}'
+        break
+      }
+      if (XARGS_SHORT_OPTIONAL_ATTACHED_CHARS.has(ch)) {
+        break
+      }
+      if (XARGS_SHORT_REQUIRED_VALUE_CHARS.has(ch)) {
+        if (j === flag.length - 1) consumedNext = true
+        break
+      }
+    }
+    i += consumedNext ? 2 : 1
   }
   if (i >= args.length) return undefined
 

@@ -11,7 +11,7 @@ import {
 } from '@dsmatrix/security-policy'
 import { applyDesiredState, LOCKED_OVERLAY_FILENAME } from '../../../src/pro/enterprise/reconcile.ts'
 import { applySecurityGuard } from '../../../src/workbench-plugin/host/security/guard-plugin.ts'
-import { isFreshQueueFileLock, withQueueFileLock } from '../../../src/workbench-plugin/host/security/audit-log.ts'
+import { isFreshQueueFileLock, isLockOwnerPidAlive, withQueueFileLock } from '../../../src/workbench-plugin/host/security/audit-log.ts'
 import {
   readLocalSecurityGuardrails,
   writeLocalSecurityGuardrails,
@@ -415,6 +415,18 @@ export async function runSecurityPolicyRegressions(mountToolsContext) {
       assert.equal(withQueueFileLock(lockTarget, () => 'recovered-symlink'), 'recovered-symlink')
       assert.equal(readFileSync(victimFile, 'utf8'), 'keep-me', 'recovering symlink lock must never modify or delete target')
     }
+
+    assert.equal(isLockOwnerPidAlive(process.pid), true, 'current process PID must be alive')
+    assert.equal(isLockOwnerPidAlive(999999999), false, 'non-existent PID must be dead')
+
+    // Remote host/container lock token with fresh mtime must not be treated as dead via local ESRCH.
+    writeFileSync(lockFile, '999999999:deadbeef:00000000', { mode: 0o600 })
+    assert.equal(isFreshQueueFileLock(lockTarget), true, 'fresh remote-host lock must stay fresh despite local ESRCH')
+    const remoteOldDate = new Date(Date.now() - 20_000)
+    utimesSync(lockFile, remoteOldDate, remoteOldDate)
+    assert.equal(isFreshQueueFileLock(lockTarget), false, 'expired remote-host lock must recover by mtime')
+    assert.equal(withQueueFileLock(lockTarget, () => 'recovered-remote-expired'), 'recovered-remote-expired')
+    assert.equal(existsSync(lockFile), false)
 
     console.log('✓ enterprise single-source isolation, .env decoupling, persistent trusted allowances, shared PTC lock, and stale lock recovery verified')
   } finally {

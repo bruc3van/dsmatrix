@@ -32,6 +32,8 @@ export async function runGatewayDlpAuditRegressions({
   const SPLIT_GH = 'ghp_SplitSseEventBoundarySecret987654'
   const SPLIT_SK = 'sk-proj-SplitResponsesDeltaSecret123456'
   const SPLIT_FN = 'AKIAZ2X3C4V5B6N7M8L9'
+  const SPLIT_BEARER = 'SyntheticBearerBoundaryToken987654'
+  const FRAME2_AWS = 'AKIAK8J7H6G5F4D3S2A1'
 
   // 1. MCP POST SSE & GET SSE cross-event secret splitting (block & redact) + WHATWG SSE delimiters
   assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
@@ -93,12 +95,62 @@ export async function runGatewayDlpAuditRegressions({
   assert.equal(mcpSplitRedactBody.includes(SPLIT_GH.slice(16)), false, 'split suffix must be redacted in MCP GET SSE')
   assert.match(mcpSplitRedactBody, /\[REDACTED:github-token:[0-9a-f]{8}\]/u)
   assert.ok(mcpSplitRedactBody.includes(' tail'), 'non-secret trailing text after redacted suffix must remain intact')
+  for (const frame of mcpSplitRedactBody.split('\n\n').filter(f => f.trim() !== '')) {
+    const dataLine = frame.split('\n').find(l => l.startsWith('data:'))
+    assert.ok(dataLine !== undefined, 'SSE frame must keep data: line')
+    const parsedFrame = JSON.parse(dataLine.slice(5).trim())
+    assert.equal(parsedFrame.jsonrpc, '2.0', 'redacted cross-frame SSE payload must remain valid JSON-RPC')
+  }
+
+  // Redact mode: escaped quotes + second secret in Frame 2 + prefix-boundary Bearer/Authorization splits all keep valid JSON-RPC
+  setNextMcpResponder((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: `p=${SPLIT_AWS.slice(0, 8)}` } })}\n\n`)
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: `${SPLIT_AWS.slice(8)}","k":"${FRAME2_AWS}"}` } })}\n\n`)
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: 'Bearer ' } })}\n\n`)
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: `${SPLIT_BEARER} ok` } })}\n\n`)
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: 'Authorization: Bearer ' } })}\n\n`)
+    res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { data: `${SPLIT_BEARER}` } })}\n\n`)
+    res.end()
+  })
+  const mcpJsonValidRes = await fetch(base + '/mcp/corp-mcp', {
+    method: 'GET',
+    headers: { authorization: 'Bearer ' + gwKey, accept: 'text/event-stream' },
+  })
+  const mcpJsonValidBody = await mcpJsonValidRes.text()
+  assert.equal(mcpJsonValidBody.includes(SPLIT_AWS.slice(8)), false)
+  assert.equal(mcpJsonValidBody.includes(FRAME2_AWS), false)
+  assert.equal(mcpJsonValidBody.includes(SPLIT_BEARER), false)
+  const parsedFrames = mcpJsonValidBody.split('\n\n').filter(f => f.trim() !== '').map((frame) => {
+    const line = frame.split('\n').find(l => l.startsWith('data:'))
+    assert.ok(line !== undefined)
+    return JSON.parse(line.slice(5).trim())
+  })
+  assert.equal(parsedFrames.length, 6, 'all 6 redacted SSE frames must parse as valid JSON-RPC')
+  assert.ok(parsedFrames[3].params.data.includes(' ok'), 'trailing text after prefix-boundary redacted Bearer must survive')
+  assert.equal(parsedFrames[4].params.data, 'Authorization: Bearer ', 'bare Authorization: Bearer prefix must not false-redact')
+  assert.match(parsedFrames[5].params.data, /\[REDACTED:(?:http-auth-header|auth-bearer-basic):[0-9a-f]{8}\]/u)
 
   // 2. MCP fail-closed on spoofed Content-Type params, missing Content-Type binary, disguised binary text/plain, unsupported Content-Encoding
   assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
     gatewayDlp: { enabled: true, action: 'block', observeResponses: true, ruleOverrides: {} },
     overrides: [],
   }, secCookie)).status, 200)
+
+  // Empty 202 Accepted / 204 No Content notification responses without Content-Type must NOT be falsely blocked in enforce mode
+  for (const [status, extraHdrs] of [[202, {}], [204, {}], [204, { 'content-encoding': 'zstd' }]]) {
+    setNextMcpResponder((_req, res) => {
+      res.writeHead(status, extraHdrs)
+      res.end()
+    })
+    const notifRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    })
+    assert.equal(notifRes.status, status, `empty ${String(status)} notification without Content-Type must pass through`)
+    await notifRes.text()
+  }
 
   const failClosedCases = [
     ['spoofed json param on octet-stream', { 'content-type': 'application/octet-stream; profile="application/json"' }, Buffer.from([0x00, 0x01, 0x02, 0xff])],
@@ -202,6 +254,21 @@ export async function runGatewayDlpAuditRegressions({
       res.end(Buffer.from('raw-zstd-payload'))
       return
     }
+    if (req.url === '/gzip-empty') {
+      res.writeHead(req.method === 'HEAD' ? 200 : 202, { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '0' })
+      res.end()
+      return
+    }
+    if (req.url === '/gzip-bad') {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' })
+      res.end(Buffer.from('not-valid-gzip-data'))
+      return
+    }
+    if (req.url === '/gzip-bomb') {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' })
+      res.end(gzipSync(Buffer.alloc(6 * 1024 * 1024, 0x41)))
+      return
+    }
     if (req.url === '/redir') {
       res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' })
       res.end()
@@ -217,7 +284,32 @@ export async function runGatewayDlpAuditRegressions({
     const gzRes = await safeOutboundFetch(`http://127.0.0.1:${String(stubPort)}/gzip`, {}, allowOpts)
     assert.equal(gzRes.status, 200)
     assert.equal(gzRes.headers.get('content-encoding'), null, 'gzip content-encoding header stripped after transparent decompression')
+    assert.equal(gzRes.headers.get('content-length'), null, 'gzip content-length header stripped after transparent decompression')
     assert.deepEqual(await gzRes.json(), { secret: 'gzip-decoded-ok' })
+
+    const headGzRes = await safeOutboundFetch(`http://127.0.0.1:${String(stubPort)}/gzip-empty`, { method: 'HEAD' }, allowOpts)
+    assert.equal(headGzRes.status, 200)
+    assert.equal(headGzRes.headers.get('content-encoding'), 'gzip', 'HEAD response must not decompress or strip headers')
+    assert.equal(await headGzRes.text(), '')
+
+    const emptyGzRes = await safeOutboundFetch(`http://127.0.0.1:${String(stubPort)}/gzip-empty`, {}, allowOpts)
+    assert.equal(emptyGzRes.status, 202)
+    assert.equal(emptyGzRes.headers.get('content-encoding'), null)
+    assert.equal(await emptyGzRes.text(), '')
+
+    const badGzRes = await safeOutboundFetch(`http://127.0.0.1:${String(stubPort)}/gzip-bad`, {}, allowOpts)
+    await assert.rejects(
+      () => badGzRes.text(),
+      (err) => err?.code === 'Z_DATA_ERROR' || err?.cause?.code === 'Z_DATA_ERROR',
+      'malformed gzip must reject read cleanly',
+    )
+
+    const bombGzRes = await safeOutboundFetch(`http://127.0.0.1:${String(stubPort)}/gzip-bomb`, {}, allowOpts)
+    await assert.rejects(
+      () => bombGzRes.text(),
+      (err) => err?.code === 'outbound_decompression_limit' || err?.cause?.code === 'outbound_decompression_limit',
+      'gzip bomb must reject cleanly',
+    )
 
     const brRes = await safeOutboundFetch(`http://127.0.0.1:${String(stubPort)}/br`, {}, allowOpts)
     assert.equal(brRes.status, 200)
@@ -283,5 +375,5 @@ export async function runGatewayDlpAuditRegressions({
     rmSync(tlsDir, { recursive: true, force: true })
   }
 
-  return [SPLIT_AWS, SPLIT_GH, SPLIT_SK, SPLIT_FN]
+  return [SPLIT_AWS, SPLIT_GH, SPLIT_SK, SPLIT_FN, SPLIT_BEARER, FRAME2_AWS]
 }

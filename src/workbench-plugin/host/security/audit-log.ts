@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -12,6 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { SecurityEventRecord } from '@dsmatrix/security-policy'
 
@@ -22,12 +23,26 @@ const MAX_ENTERPRISE_QUEUE_LINES = 500
 const KEEP_ENTERPRISE_QUEUE_LINES = 400
 const QUEUE_LOCK_STALE_MS = 10_000
 const QUEUE_LOCK_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4))
+// Tag lock tokens with a host/container fingerprint so shared bind mounts never run local PID checks on remote locks.
+const LOCK_HOST_ID = createHash('sha256').update(hostname(), 'utf8').digest('hex').slice(0, 8)
 
-function parseLockOwnerPid(raw: string): number | undefined {
-  const match = /^(\d+)(?::[0-9a-f]+)?$/u.exec(raw.trim())
+interface LockOwnerInfo {
+  readonly pid: number
+  readonly hostId?: string
+}
+
+function parseLockOwner(raw: string): LockOwnerInfo | undefined {
+  const match = /^(\d+)(?::[0-9a-f]+(?::([0-9a-f]{8}))?)?$/u.exec(raw.trim())
   if (match === null || match[1] === undefined) return undefined
   const pid = Number(match[1])
-  return Number.isInteger(pid) && pid > 0 ? pid : undefined
+  if (!Number.isInteger(pid) || pid <= 0) return undefined
+  return match[2] !== undefined ? { pid, hostId: match[2] } : { pid }
+}
+
+function isLockOwnerDefinitivelyDead(owner: LockOwnerInfo | undefined): boolean {
+  if (owner === undefined) return false
+  if (owner.hostId !== undefined && owner.hostId !== LOCK_HOST_ID) return false
+  return !isLockOwnerPidAlive(owner.pid)
 }
 
 export function isLockOwnerPidAlive(pid: number): boolean {
@@ -73,8 +88,8 @@ export function isFreshQueueFileLock(queueFilePath: string, maxAgeMs = QUEUE_LOC
   if (Date.now() - Number(st.mtimeMs) > maxAgeMs) return false
   const content = safeReadLockContent(lockPath)
   if (content !== undefined) {
-    const ownerPid = parseLockOwnerPid(content)
-    if (ownerPid !== undefined && !isLockOwnerPidAlive(ownerPid)) return false
+    const owner = parseLockOwner(content)
+    if (isLockOwnerDefinitivelyDead(owner)) return false
   }
   return true
 }
@@ -82,7 +97,7 @@ export function isFreshQueueFileLock(queueFilePath: string, maxAgeMs = QUEUE_LOC
 export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
   mkdirSync(dirname(queueFilePath), { recursive: true })
   const lockPath = `${queueFilePath}.lock`
-  const lockToken = `${String(process.pid)}:${randomBytes(6).toString('hex')}`
+  const lockToken = `${String(process.pid)}:${randomBytes(6).toString('hex')}:${LOCK_HOST_ID}`
   const deadline = Date.now() + 2_000
   let acquired = false
   while (Date.now() < deadline) {
@@ -100,9 +115,9 @@ export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
         continue
       }
       const existingContent = safeReadLockContent(lockPath)
-      const ownerPid = existingContent !== undefined ? parseLockOwnerPid(existingContent) : undefined
+      const owner = existingContent !== undefined ? parseLockOwner(existingContent) : undefined
       const isExpired = Date.now() - Number(st.mtimeMs) > QUEUE_LOCK_STALE_MS
-      const isDeadOwner = ownerPid !== undefined && !isLockOwnerPidAlive(ownerPid)
+      const isDeadOwner = isLockOwnerDefinitivelyDead(owner)
       if (isExpired || isDeadOwner) {
         // Re-verify lock content before unlinking so two concurrent waiters cannot delete a newly acquired fresh lock.
         const currentContent = safeReadLockContent(lockPath)
