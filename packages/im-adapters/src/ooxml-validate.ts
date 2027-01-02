@@ -124,31 +124,120 @@ function readXmlAttr(attrs: string, nameLower: string): string | undefined {
   return undefined
 }
 
+function decodeXmlEntities(raw: string): string | undefined {
+  let invalid = false
+  const decoded = raw.replace(/&(#x[0-9a-f]+|#[0-9]+|amp|lt|gt|quot|apos);/giu, (match, ent: string) => {
+    const lower = ent.toLowerCase()
+    if (lower === 'amp') return '&'
+    if (lower === 'lt') return '<'
+    if (lower === 'gt') return '>'
+    if (lower === 'quot') return '"'
+    if (lower === 'apos') return "'"
+    const isHex = lower.startsWith('#x')
+    const cp = Number.parseInt(isHex ? lower.slice(2) : lower.slice(1), isHex ? 16 : 10)
+    if (!Number.isInteger(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      invalid = true
+      return match
+    }
+    return String.fromCodePoint(cp)
+  })
+  return invalid ? undefined : decoded
+}
+
+function stripXmlComments(xml: string): string | undefined {
+  if (xml.includes('<!--')) {
+    let out = ''
+    let cursor = 0
+    while (cursor < xml.length) {
+      const start = xml.indexOf('<!--', cursor)
+      if (start < 0) {
+        out += xml.slice(cursor)
+        break
+      }
+      const end = xml.indexOf('-->', start + 4)
+      if (end < 0) return undefined
+      out += xml.slice(cursor, start)
+      cursor = end + 3
+    }
+    return out
+  }
+  return xml
+}
+
+function parseZip64LfhSizes(
+  extraBuf: Buffer,
+  needUncomp: boolean,
+  needComp: boolean,
+): { uncompSize?: number; compSize?: number } | undefined {
+  let cursor = 0
+  while (cursor + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(cursor)
+    const dataSize = extraBuf.readUInt16LE(cursor + 2)
+    const fieldStart = cursor + 4
+    const fieldEnd = fieldStart + dataSize
+    if (fieldEnd > extraBuf.length) return undefined
+    if (headerId === 0x0001) {
+      // PKWARE APPNOTE §4.5.3 requires both 8-byte sizes in LFH ZIP64 extra field;
+      // accept minimal 8-byte single-field layout emitted by some streaming writers.
+      if (dataSize >= 16) {
+        const uncompSize = toSafeZipInt(extraBuf.readBigUInt64LE(fieldStart))
+        const compSize = toSafeZipInt(extraBuf.readBigUInt64LE(fieldStart + 8))
+        if (uncompSize === undefined || compSize === undefined) return undefined
+        return { uncompSize, compSize }
+      }
+      if (dataSize === 8 && needUncomp !== needComp) {
+        const size = toSafeZipInt(extraBuf.readBigUInt64LE(fieldStart))
+        if (size === undefined) return undefined
+        return needUncomp ? { uncompSize: size } : { compSize: size }
+      }
+      return undefined
+    }
+    cursor = fieldEnd
+  }
+  return undefined
+}
+
 function isSafeContentTypesXml(xml: string): boolean {
   if (/<!(?:DOCTYPE|ENTITY)\b/iu.test(xml)) return false
-  if (/(?:macroenabled|vbaproject|macrosheet|activex)/iu.test(xml)) return false
+  const withoutComments = stripXmlComments(xml)
+  if (withoutComments === undefined) return false
+  const decoded = decodeXmlEntities(withoutComments)
+  if (decoded === undefined) return false
+  if (/(?:macroenabled|vbaproject|macrosheet|activex)/iu.test(decoded)) return false
   return true
 }
 
 function isSafeRelsXml(xml: string): boolean {
   if (/<!(?:DOCTYPE|ENTITY)\b/iu.test(xml)) return false
-  const totalExternalAttrs = xml.match(/\btargetmode\s*=\s*(?:"external"|'external')/giu)?.length ?? 0
+  const withoutComments = stripXmlComments(xml)
+  if (withoutComments === undefined) return false
+  const totalExternalAttrs = withoutComments.match(/\btargetmode\s*=\s*(?:"\s*(?:[^"]*&#|external\s*")|'\s*(?:[^']*&#|external\s*'))/giu)?.length ?? 0
   let checkedExternalRels = 0
   const relRe = /<Relationship\b([^>]*)>/giu
   let match: RegExpExecArray | null
-  while ((match = relRe.exec(xml)) !== null) {
+  while ((match = relRe.exec(withoutComments)) !== null) {
     const attrs = match[1] ?? ''
-    const targetMode = (readXmlAttr(attrs, 'targetmode') ?? '').trim().toLowerCase()
-    const relType = (readXmlAttr(attrs, 'type') ?? '').trim().toLowerCase()
-    const target = (readXmlAttr(attrs, 'target') ?? '').trim()
+    const rawTargetMode = readXmlAttr(attrs, 'targetmode')
+    const rawRelType = readXmlAttr(attrs, 'type')
+    const rawTarget = readXmlAttr(attrs, 'target')
+    const decodedMode = rawTargetMode !== undefined ? decodeXmlEntities(rawTargetMode) : ''
+    const decodedType = rawRelType !== undefined ? decodeXmlEntities(rawRelType) : ''
+    const decodedTarget = rawTarget !== undefined ? decodeXmlEntities(rawTarget) : ''
+    if (decodedMode === undefined || decodedType === undefined || decodedTarget === undefined) return false
+    const targetMode = decodedMode.trim().toLowerCase()
+    const relType = decodedType.trim().toLowerCase()
+    const target = decodedTarget.trim()
     if (/^(?:file:|ms-msdt:|javascript:|vbscript:|\\\\)/iu.test(target)) return false
     if (targetMode === 'external') {
       checkedExternalRels += 1
       if (!relType.endsWith('/hyperlink')) return false
       if (!/^(?:https?:\/\/|mailto:|#)/iu.test(target)) return false
+    } else if (rawTargetMode !== undefined && /&#/u.test(rawTargetMode)) {
+      return false
     }
   }
-  return checkedExternalRels === totalExternalAttrs
+  const normalizedExternalCount = withoutComments.match(/\btargetmode\s*=\s*(?:"\s*external\s*"|'\s*external\s*')/giu)?.length ?? 0
+  return checkedExternalRels === normalizedExternalCount && totalExternalAttrs >= normalizedExternalCount
 }
 
 function extractMetadataEntryText(
@@ -288,8 +377,18 @@ export function isValidOoxmlBuffer(buf: Buffer, ext: OoxmlExtension): boolean {
     const lfhDataStart = lfhOff + 30 + lfhNameLen + lfhExtraLen
     if (lfhDataStart > cdOffset || compSize > cdOffset - lfhDataStart) return false
     if ((lfhFlags & 0x0008) === 0) {
-      if (lfhCompSize !== 0xffffffff && lfhCompSize !== compSize) return false
-      if (lfhUncompSize !== 0xffffffff && lfhUncompSize !== uncompSize) return false
+      const lfhNeedComp = lfhCompSize === 0xffffffff
+      const lfhNeedUncomp = lfhUncompSize === 0xffffffff
+      if (lfhNeedComp || lfhNeedUncomp) {
+        const lfhExtraBuf = buf.subarray(lfhOff + 30 + lfhNameLen, lfhDataStart)
+        const lfhZ64 = parseZip64LfhSizes(lfhExtraBuf, lfhNeedUncomp, lfhNeedComp)
+        if (lfhZ64 === undefined) return false
+        if (lfhZ64.compSize !== undefined && lfhZ64.compSize !== compSize) return false
+        if (lfhZ64.uncompSize !== undefined && lfhZ64.uncompSize !== uncompSize) return false
+      } else {
+        if (lfhCompSize !== compSize) return false
+        if (lfhUncompSize !== uncompSize) return false
+      }
     }
     if (method === 0 && compSize !== uncompSize) return false
 

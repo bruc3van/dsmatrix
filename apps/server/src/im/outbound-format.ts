@@ -21,9 +21,9 @@ import { formatApprovalBodyForImWithMeta } from './question-reply.ts'
 
 const MAX_REPLY_SUMMARY_CHARS = 3_600
 
-function formatTruncatedReplyText(reply: string): { readonly text: string; readonly truncated: boolean } {
+function formatTruncatedReplyText(reply: string, forceTruncated = false): { readonly text: string; readonly truncated: boolean } {
   const res = truncateMarkdownSafely(reply, MAX_REPLY_SUMMARY_CHARS)
-  if (!res.truncated) return { text: res.text, truncated: false }
+  if (!res.truncated && !forceTruncated) return { text: res.text, truncated: false }
   const sep = res.closedFence ? '\n' : ''
   return {
     text: `${res.text}${sep}…\n（内容已截断，完整结果请点击下方链接查看）`,
@@ -68,8 +68,9 @@ export function buildRunTerminalEnvelope(input: {
   readonly targetAccountId: string
   readonly targetProvider: ImProvider
   readonly streamKey: string
+  readonly replyPreTruncated?: boolean
 }): Extract<SemanticOutboundEnvelope, { kind: 'run_result' }> {
-  const { run, title, statusLabel, durationSec, isFailure, isAdminTarget, imPolicy, publicBase, readableError, artifactCount, eligibleAttachmentCount, targetAccountId, targetProvider, streamKey } = input
+  const { run, title, statusLabel, durationSec, isFailure, isAdminTarget, imPolicy, publicBase, readableError, artifactCount, eligibleAttachmentCount, targetAccountId, targetProvider, streamKey, replyPreTruncated } = input
   const lines: string[] = []
   const trimmedReply = typeof run.final_reply_text === 'string'
     ? sanitizeImReplyText(run.final_reply_text)
@@ -77,7 +78,7 @@ export function buildRunTerminalEnvelope(input: {
   const canIncludeReply = run.status === 'succeeded'
     && imPolicy.replyBodyMode === 'summary'
     && trimmedReply !== ''
-  const replyOut = canIncludeReply ? formatTruncatedReplyText(trimmedReply) : undefined
+  const replyOut = canIncludeReply ? formatTruncatedReplyText(trimmedReply, replyPreTruncated === true) : undefined
   const isReplyTruncated = replyOut?.truncated === true
   const canDeliverAttachments = run.status === 'succeeded'
     && imPolicy.replyBodyMode === 'summary'

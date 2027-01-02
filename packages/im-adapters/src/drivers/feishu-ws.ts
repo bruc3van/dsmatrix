@@ -1384,7 +1384,18 @@ export const feishuWsDriver: ImChannelDriver = {
           await establishTask.catch(() => undefined)
         }
         if (inFlightTasks.size > 0) {
-          await Promise.allSettled([...inFlightTasks])
+          let waitTimer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              Promise.allSettled([...inFlightTasks]),
+              new Promise<void>((resolveWait) => {
+                waitTimer = setTimeout(resolveWait, 1_500)
+                waitTimer.unref?.()
+              }),
+            ])
+          } finally {
+            if (waitTimer !== undefined) clearTimeout(waitTimer)
+          }
         }
         handlers.onStatus('disconnected')
       },

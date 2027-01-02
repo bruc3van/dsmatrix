@@ -41,6 +41,7 @@ const CLAIM_LEASE_ATTACHMENT_MS = 90_000
 const EPHEMERAL_OUTBOX_TTL_MS = 60_000
 const MAX_IM_ATTACHMENT_BYTES = 10 * 1024 * 1024
 const MAX_TEXT_DLP_ATTACHMENT_BYTES = 2 * 1024 * 1024
+const MAX_REPLY_PRE_SCAN_CHARS = 16_384
 const MAX_IM_ATTACHMENTS_PER_RUN = 5
 const DEFAULT_PROGRESS_THROTTLE_MS = 2_000
 const MAX_PROGRESS_UPDATES_PER_RUN = 12
@@ -955,11 +956,25 @@ export function createImOutbound(deps: ImOutboundDeps) {
           : '')
     const streamKey = `run:${run.parent_run_id ?? run.id}`
     const runReplyHandle = await resolveRunReplyHandle(run)
-    // Redact final reply text before truncation so secrets straddling MAX_REPLY_SUMMARY_CHARS never leak prefixes.
-    const redactedFinalReply = typeof run.final_reply_text === 'string' && run.final_reply_text !== ''
-      ? await redactMessageText(run.final_reply_text)
-      : run.final_reply_text
-    const safeRun = redactedFinalReply === run.final_reply_text ? run : { ...run, final_reply_text: redactedFinalReply }
+    // Sanitize and bound oversized replies before DLP so <think> blocks are stripped and
+    // secrets straddling MAX_REPLY_SUMMARY_CHARS (3,600) are redacted without failing >2 MB replies.
+    let safeRun = run
+    let replyPreTruncated = false
+    if (typeof run.final_reply_text === 'string' && run.final_reply_text !== '') {
+      const normalizedReply = sanitizeImReplyText(run.final_reply_text)
+      let scanSource = normalizedReply
+      if (normalizedReply.length > MAX_REPLY_PRE_SCAN_CHARS) {
+        let cut = MAX_REPLY_PRE_SCAN_CHARS
+        const lastCode = normalizedReply.charCodeAt(cut - 1)
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) cut -= 1
+        scanSource = normalizedReply.slice(0, cut)
+        replyPreTruncated = true
+      }
+      const redactedFinalReply = scanSource !== '' ? await redactMessageText(scanSource) : ''
+      if (redactedFinalReply !== run.final_reply_text) {
+        safeRun = { ...run, final_reply_text: redactedFinalReply }
+      }
+    }
 
     for (const [targetKey, target] of targets.entries()) {
       const recipient = await store.user(target.targetUserId)
@@ -980,6 +995,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
         targetAccountId: target.accountId,
         targetProvider: target.provider,
         streamKey,
+        ...(replyPreTruncated ? { replyPreTruncated: true } : {}),
       })
       const isPinnedTriggerTarget = run.im_provider === target.provider
         && run.im_chat_id === target.externalChatId
