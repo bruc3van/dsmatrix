@@ -211,6 +211,21 @@ export interface DesktopManagedProbeUrlsInput {
   readonly personalRegistryUrl?: string
 }
 
+function resolvePersonalRegistryProbeUrl(
+  mode: DesktopManagedProbeUrlsInput['personalRegistryMode'],
+  customUrl: string | undefined,
+): string {
+  switch (mode) {
+    case 'official':
+      return 'https://registry.npmjs.org'
+    case 'custom':
+      return customUrl !== undefined && customUrl.trim() !== '' ? customUrl : 'https://registry.npmmirror.com'
+    case 'auto':
+    case 'npmmirror':
+      return 'https://registry.npmmirror.com'
+  }
+}
+
 export function resolveDesktopManagedProbeUrls(input: DesktopManagedProbeUrlsInput): {
   readonly updateFeedUrl?: string
   readonly pluginRegistryUrl?: string
@@ -218,7 +233,7 @@ export function resolveDesktopManagedProbeUrls(input: DesktopManagedProbeUrlsInp
   let updateFeedUrl: string | undefined
   if (input.managedUpdateFeedUrl !== undefined && input.managedUpdateFeedUrl !== '') {
     updateFeedUrl = input.managedUpdateFeedUrl
-  } else if (!(input.enterpriseActive && input.enterpriseMode === 'file')) {
+  } else if (!input.enterpriseActive) {
     updateFeedUrl = 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json'
   }
 
@@ -228,19 +243,9 @@ export function resolveDesktopManagedProbeUrls(input: DesktopManagedProbeUrlsInp
       pluginRegistryUrl = input.managedPluginRegistry
     } else if (Array.isArray(input.managedPluginFallbackRegistries)) {
       pluginRegistryUrl = input.managedPluginFallbackRegistries.find(url => url.trim() !== '')
-    } else {
-      pluginRegistryUrl = input.personalRegistryMode === 'official'
-        ? 'https://registry.npmjs.org'
-        : input.personalRegistryMode === 'custom' && input.personalRegistryUrl !== undefined
-          ? input.personalRegistryUrl
-          : 'https://registry.npmmirror.com'
     }
   } else {
-    pluginRegistryUrl = input.personalRegistryMode === 'official'
-      ? 'https://registry.npmjs.org'
-      : input.personalRegistryMode === 'custom' && input.personalRegistryUrl !== undefined
-        ? input.personalRegistryUrl
-        : 'https://registry.npmmirror.com'
+    pluginRegistryUrl = resolvePersonalRegistryProbeUrl(input.personalRegistryMode, input.personalRegistryUrl)
   }
   return {
     ...(updateFeedUrl !== undefined ? { updateFeedUrl } : {}),

@@ -81,12 +81,12 @@ grep "DSMatrix-Server-${version}-linux-amd64-offline.tar.gz" SHA256SUMS.txt | sh
 # 2. 解压并导入全部离线镜像
 tar -xzf DSMatrix-Server-${version}-linux-amd64-offline.tar.gz
 cd DSMatrix-Server-${version}-linux-amd64-offline
-docker load -i images/dsmatrix-core.tar.gz
+docker load -i images.tar
 
 # 3. 初始化 .env 并启动（离线包默认启用 DSMATRIX_OUTBOUND_POLICY=intranet）
 cp .env.example .env
 # 编辑 .env 填入 DSMATRIX_PUBLIC_URL、DSMATRIX_SERVER_SECRET 与 POSTGRES_PASSWORD
-docker compose up -d
+docker compose up -d --no-build --pull never --wait
 \`\`\`
 
 > 升级服务端不会改动 PostgreSQL 数据卷，启动时会自动执行增量数据库迁移；如未改动桌面端协议，员工无需强制重装客户端。

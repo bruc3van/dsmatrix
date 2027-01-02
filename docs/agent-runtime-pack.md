@@ -95,7 +95,9 @@ pnpm run package:agent-runtime -- \
   --runtime-version 2.3.0-r1 \
   --out ./dist/agent-runtime-linux-x64-2.3.0-r1.zip
 
-# 可选：使用 Ed25519 私钥文件签名清单并输出自检后的 ZIP 与 SHA-256（自动派生规范 ed25519:... keyId）
+# 可选：使用官方发布私钥或服务端当前组织签名私钥签名清单并输出自检后的 ZIP 与 SHA-256（自动派生规范 ed25519:... keyId）
+# 企业自托管自定义运行时包通过场景包 SHA-256 钉扎信任（org-pinned），默认无需签名；
+# 仅官方发布公钥（AGENT_RUNTIME_PUBLIC_KEYS）或当前组织公钥签名的运行时包可通过控制台验签，未注册的独立私钥签名包会被服务端返回 400 invalid_runtime_pack_signature 拒绝。
 pnpm run package:agent-runtime -- \
   --runtime-dir /path/to/primary-runtime \
   --platform mac-arm64 \

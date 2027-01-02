@@ -878,6 +878,38 @@ try {
   assert.equal(signedInfo?.platform, 'darwin')
   assert.equal(signedInfo?.arch, 'arm64')
 
+  // Verify unregistered self-signed runtime pack is rejected (400), while org-signed runtime pack is accepted (signed=true).
+  const unregisteredSignedRes = await fetch(base + '/admin/api/runtime-packs?filename=agent-runtime-mac-arm64-untrusted.zip', {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/octet-stream' },
+    body: readFileSync(signedZipPath),
+  })
+  assert.equal(unregisteredSignedRes.status, 400, 'runtime pack signed by unregistered key must be rejected')
+  assert.equal((await unregisteredSignedRes.json()).error, 'invalid_runtime_pack_signature')
+
+  const orgSigning = await app.store.signingKey()
+  const orgKeyFile = join(work, 'org-runtime-signing.pem')
+  writeFileSync(orgKeyFile, orgSigning.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  const orgSignedZipPath = join(work, 'agent-runtime-mac-arm64-org-signed.zip')
+  const orgSignedPack = await packageAgentRuntime({
+    runtimeDir: rtInputDir,
+    platform: 'mac-arm64',
+    runtimeVersion: '2.3.0-r3',
+    pythonVersion: '3.12.14',
+    out: orgSignedZipPath,
+    signingKeyFile: orgKeyFile,
+    keyId: orgSigning.record.keyId,
+  })
+  const orgSignedUploadRes = await fetch(base + '/admin/api/runtime-packs?filename=agent-runtime-mac-arm64-org-signed.zip', {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/octet-stream' },
+    body: readFileSync(orgSignedZipPath),
+  })
+  assert.equal(orgSignedUploadRes.status, 200, 'runtime pack signed by tenant signing key must be accepted')
+  const orgSignedUploaded = await orgSignedUploadRes.json()
+  assert.equal(orgSignedUploaded.sha256, orgSignedPack.sha256)
+  assert.equal(orgSignedUploaded.signed, true)
+
   // Upload unsignedPack to live server and verify Range / 304 / 416 / HEAD / concurrency throttling.
   const zipBuf = readFileSync(unsignedZipPath)
   const uploadRtRes = await fetch(base + '/admin/api/runtime-packs?filename=agent-runtime-linux-x64.zip', {

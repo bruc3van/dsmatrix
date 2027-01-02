@@ -398,7 +398,7 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     req: IncomingMessage,
     requestedFilename: string | undefined,
     uploadedBy: string,
-    options?: { idleTimeoutMs?: number },
+    options?: { idleTimeoutMs?: number; publicKeys?: readonly PublicKeyRecord[] },
   ): Promise<HostedRuntimePack> {
     const contentLengthHeader = req.headers['content-length']
     if (typeof contentLengthHeader === 'string') {
@@ -460,7 +460,7 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
       await pipeline(req, meter, out)
       if (sizeBytes === 0) throw new HttpError(400, 'invalid_runtime_pack', 'empty upload body')
       const sha256 = hash.digest('hex')
-      const meta = await readRuntimeManifestFromZip(tmpPath)
+      const meta = await readRuntimeManifestFromZip(tmpPath, options?.publicKeys ?? AGENT_RUNTIME_PUBLIC_KEYS)
       const filename = safeFilename(requestedFilename, meta.runtimeVersion, meta.platform)
       const finalPath = diskPathFor(sha256)
       const now = Date.now()

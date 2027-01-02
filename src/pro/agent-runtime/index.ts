@@ -22,6 +22,7 @@ export {
   assertSafeArchiveMetadata,
   assertSafeExtractedTree,
   assertSafeExtractedTreeAsync,
+  inspectZipArchiveMetadata,
   installEnterpriseCustomRuntime,
   isZipArchiveUrl,
   type ArchiveEntryMetadata,

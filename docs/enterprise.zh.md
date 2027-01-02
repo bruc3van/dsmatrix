@@ -302,6 +302,20 @@ server {
     proxy_set_header X-Forwarded-Proto $scheme;
   }
 
+  # 模型与 MCP 流式网关及运行产物上传（禁用响应缓冲并放宽流式空闲超时与请求体上限）
+  location ~ ^/v1/(chat/completions|messages|responses|mcp/|device-runs/) {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 128m;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+  }
+
   # 大文件上传：安装包、运行时包、托管插件包与知识库分片上传
   location ~ ^/(admin/api/(client-updates/|runtime-packs($|/)|market/packages($|/)|kb/)|v1/knowledge/) {
     proxy_pass http://127.0.0.1:8080;

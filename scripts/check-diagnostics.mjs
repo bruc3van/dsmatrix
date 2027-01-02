@@ -676,6 +676,18 @@ async function main() {
     assert.equal(entFileManagedUrls.updateFeedUrl, 'https://updates.corp.local/dsmatrix-latest.json')
     assert.equal(entFileManagedUrls.pluginRegistryUrl, 'https://npm.corp.local/')
 
+    const entServerColdStartUrls = resolveDesktopManagedProbeUrls({
+      enterpriseActive: true,
+      enterpriseMode: 'server',
+      managedUpdateFeedUrl: undefined,
+      managedPluginRegistry: undefined,
+      managedPluginFallbackRegistries: undefined,
+      personalRegistryMode: 'official',
+      personalRegistryUrl: 'https://registry.npmjs.org/',
+    })
+    assert.equal(entServerColdStartUrls.updateFeedUrl, undefined, 'enterprise server mode before DesiredState sync must not probe public update feed')
+    assert.equal(entServerColdStartUrls.pluginRegistryUrl, undefined, 'enterprise server mode before DesiredState sync must not probe public npmjs')
+
     const personalUrls = resolveDesktopManagedProbeUrls({
       enterpriseActive: false,
       enterpriseMode: undefined,

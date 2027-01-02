@@ -408,7 +408,7 @@ async function inspectTarGzArchiveMetadata(archiveFile: string): Promise<Archive
   }
 }
 
-async function inspectZipArchiveMetadata(archiveFile: string): Promise<ArchiveEntryMetadata[]> {
+export async function inspectZipArchiveMetadata(archiveFile: string): Promise<ArchiveEntryMetadata[]> {
   const handle = await open(archiveFile, 'r')
   const readExact = async (length: number, position: number, label: string): Promise<Buffer> => {
     if (length === 0) return Buffer.alloc(0)

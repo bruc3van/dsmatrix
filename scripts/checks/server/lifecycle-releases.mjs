@@ -925,6 +925,26 @@ export async function runLifecycleReleasesPhase(ctx) {
   assert.equal(resolveClientIp(makeReqIp('fe80::1%eth0', '198.51.100.24'), tpCidr), 'fe80::1', 'non-matching IPv6 peer ignores forwarded headers')
   assert.equal(resolveClientIp(makeReqIp('169.254.169.254', '198.51.100.25'), tpPrivate), '169.254.169.254', 'link-local IPv4 is not trusted under private')
   assert.equal(resolveClientIp(makeReqIp('fe80::1', '198.51.100.26'), tpPrivate), 'fe80::1', 'link-local IPv6 is not trusted under private')
+  assert.equal(
+    resolveClientIp(makeReqIp('127.0.0.1', '198.51.100.99, 203.0.113.5:54321'), tpLoopback),
+    '203.0.113.5',
+    'ipv4:port appended by trusted proxy is parsed instead of falling through to spoofed left hop',
+  )
+  assert.equal(
+    resolveClientIp(makeReqIp('127.0.0.1', '198.51.100.99, [2001:0db8::2]:8443'), tpLoopback),
+    '2001:db8::2',
+    '[ipv6]:port appended by trusted proxy is parsed and canonicalized',
+  )
+  assert.equal(
+    resolveClientIp(makeReqIp('127.0.0.1', '198.51.100.99, malformed_hop'), tpLoopback),
+    '127.0.0.1',
+    'malformed right-side XFF hop must stop stripping and fall back to peer rather than trusting spoofed left hop',
+  )
+  assert.equal(
+    resolveClientIp(makeReqIp('127.0.0.1', undefined, '203.0.113.9:12345'), tpLoopback),
+    '203.0.113.9',
+    'x-real-ip supports ipv4:port',
+  )
 
   // Verify DSMATRIX_REQUEST_TIMEOUT_MS bounds & default (30 min = 1_800_000 ms).
   assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 1_800_000)

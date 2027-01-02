@@ -25,6 +25,7 @@ import {
   signDocument,
 } from '../packages/protocol/src/index.ts'
 import { readRuntimeManifestFromZip } from '../apps/server/src/runtime-packs.ts'
+import { assertSafeArchiveMetadata, inspectZipArchiveMetadata } from '../src/pro/agent-runtime/custom-install.ts'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const UPSTREAM_DESKTOP_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop')
@@ -418,6 +419,7 @@ export async function packageAgentRuntime(options) {
     await writer.addEntry('runtime.json', Buffer.from(JSON.stringify(manifestDoc, null, 2) + '\n', 'utf8'), false)
     const { sha256, sizeBytes } = await writer.finalize()
 
+    assertSafeArchiveMetadata(await inspectZipArchiveMetadata(tmpZip))
     const checked = verifyKeys !== undefined
       ? await readRuntimeManifestFromZip(tmpZip, verifyKeys)
       : await readRuntimeManifestFromZip(tmpZip)

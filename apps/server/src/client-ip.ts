@@ -298,6 +298,35 @@ export function parseTrustProxy(raw: string | undefined): TrustProxyPolicy {
   }
 }
 
+export function parseForwardedIpToken(raw: string | undefined): string | undefined {
+  const direct = normalizeIpLiteral(raw)
+  if (direct !== undefined) return direct
+  if (typeof raw !== 'string') return undefined
+  const candidate = raw.trim()
+  if (candidate === '') return undefined
+
+  const bracketed = /^\[([^\]]+)\]:(\d{1,5})$/u.exec(candidate)
+  if (bracketed !== null) {
+    const portStr = bracketed[2] ?? ''
+    if (portStr.startsWith('0')) return undefined
+    const port = Number(portStr)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined
+    return normalizeIpLiteral(`[${bracketed[1] ?? ''}]`)
+  }
+
+  const firstColon = candidate.indexOf(':')
+  if (firstColon > 0 && firstColon === candidate.lastIndexOf(':')) {
+    const hostPart = candidate.slice(0, firstColon)
+    const portStr = candidate.slice(firstColon + 1)
+    if (!/^[1-9]\d{0,4}$/u.test(portStr)) return undefined
+    const port = Number(portStr)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined
+    const v4 = parseIpv4Uint32(hostPart)
+    return v4 !== undefined ? uint32ToIpv4(v4) : undefined
+  }
+  return undefined
+}
+
 export function resolveClientIp(
   req: {
     socket?: { remoteAddress?: string }
@@ -315,24 +344,27 @@ export function resolveClientIp(
     const rawXff = headers['x-forwarded-for']
     const xffHeader = Array.isArray(rawXff) ? rawXff.join(',') : rawXff
     if (typeof xffHeader === 'string' && xffHeader.trim() !== '') {
-      const chain: string[] = []
-      for (const part of xffHeader.split(',')) {
-        const ip = normalizeIpLiteral(part)
-        if (ip !== undefined) chain.push(ip)
-      }
-      if (chain.length > 0) {
-        // Walk right-to-left stripping trusted proxy hops; if every hop matches
-        // the policy, return the left-most client IP.
-        for (let idx = chain.length - 1; idx >= 0; idx -= 1) {
-          const hop = chain[idx]
-          if (hop !== undefined && !matchesTrustPolicy(hop, policy)) return hop
+      const rawParts = xffHeader.split(',').map(part => part.trim())
+      let leftmostTrusted: string | undefined
+      let sawInvalidHop = false
+      // Walk right-to-left stripping trusted proxy hops; stop immediately on any
+      // malformed/unparseable hop so right-side non-IP tokens never let a client-spoofed
+      // left-side entry bypass rate limiting.
+      for (let idx = rawParts.length - 1; idx >= 0; idx -= 1) {
+        const hop = parseForwardedIpToken(rawParts[idx])
+        if (hop === undefined) {
+          sawInvalidHop = true
+          break
         }
-        return chain[0] ?? peer
+        if (!matchesTrustPolicy(hop, policy)) return hop
+        leftmostTrusted = hop
       }
+      if (!sawInvalidHop && leftmostTrusted !== undefined) return leftmostTrusted
+      if (sawInvalidHop) return peer
     }
     const rawRealIp = headers['x-real-ip']
     const realIpHeader = Array.isArray(rawRealIp) ? rawRealIp[0] : rawRealIp
-    const realIp = normalizeIpLiteral(realIpHeader)
+    const realIp = parseForwardedIpToken(realIpHeader)
     if (realIp !== undefined) return realIp
   }
   return peer

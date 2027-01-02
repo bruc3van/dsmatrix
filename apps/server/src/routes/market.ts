@@ -5,7 +5,7 @@ import { type Context, HttpError, readBuffer, readJson, readMultipart, redirect,
 import { isValidPackageName } from '../market.ts'
 import { tenantPluginRegistry } from '../store.ts'
 import { streamHostedBinaryAsset } from '../stream-asset.ts'
-import type { ProfileSpec } from '@dsmatrix/protocol'
+import { AGENT_RUNTIME_PUBLIC_KEYS, type ProfileSpec } from '@dsmatrix/protocol'
 
 export function registerMarketRoutes(router: Router, app: AppContext): void {
   const { config, db, revisionNotifier, store, market, runtimePacks } = app
@@ -422,7 +422,10 @@ export function registerMarketRoutes(router: Router, app: AppContext): void {
   router.post('/admin/api/runtime-packs', async (ctx) => {
     const me = await admin(ctx)
     const filename = ctx.url.searchParams.get('filename') ?? undefined
-    const uploaded = await runtimePacks.uploadFromStream(ctx.req, filename, me.id)
+    const orgKeys = await store.publicKeys()
+    const uploaded = await runtimePacks.uploadFromStream(ctx.req, filename, me.id, {
+      publicKeys: [...AGENT_RUNTIME_PUBLIC_KEYS, ...orgKeys],
+    })
     await store.audit({
       actorType: 'admin',
       actorId: me.id,

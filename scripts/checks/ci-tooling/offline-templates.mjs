@@ -27,6 +27,21 @@ export function runOfflineTemplateChecks(rootDir) {
   assert.ok(offlineReadme.includes('__BUNDLE_NAME__'), 'deploy/offline/README.zh.md must use __BUNDLE_NAME__ placeholder for multi-arch bundles')
   assert.ok(offlineReadme.includes('environment-variables.zh.md'), 'deploy/offline/README.zh.md must reference bundled environment-variables.zh.md')
 
+  const releaseNotesScript = readFileSync(join(rootDir, 'scripts', 'write-console-release-notes.mjs'), 'utf8')
+  assert.ok(
+    releaseNotesScript.includes('docker load -i images.tar'),
+    'scripts/write-console-release-notes.mjs must load offline images from images.tar',
+  )
+  assert.ok(
+    releaseNotesScript.includes('docker compose up -d --no-build --pull never --wait'),
+    'scripts/write-console-release-notes.mjs must launch offline compose with --no-build --pull never --wait',
+  )
+  assert.equal(
+    releaseNotesScript.includes('images/dsmatrix-core.tar.gz'),
+    false,
+    'scripts/write-console-release-notes.mjs must not reference non-existent images/dsmatrix-core.tar.gz',
+  )
+
   for (const rel of ['deploy/.env.example', 'deploy/offline/.env.example']) {
     const envText = readFileSync(join(rootDir, rel), 'utf8')
     const activeKeys = new Set()
