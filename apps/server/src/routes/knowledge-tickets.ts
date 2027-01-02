@@ -332,6 +332,9 @@ export function registerKnowledgeTicketRoutes(router: Router, app: AppContext, k
       runAllowedSpaceIds = new Set(parsedSpaces.filter((item): item is string => typeof item === 'string'))
     }
 
+    let liveRelPath = payload.relPath
+    let liveMimeType = payload.mimeType
+    let liveSizeBytes = payload.sizeBytes
     if (payload.kind === 'doc') {
       const found = await knowledgeStore.getDocument(payload.targetId)
       if (found === undefined || found.document.deleted_at !== null) {
@@ -346,6 +349,9 @@ export function registerKnowledgeTicketRoutes(router: Router, app: AppContext, k
       }
       await assertRunAllowedSpace(runAllowedSpaceIds, found.document.space_id, person.id, payload.runId)
       await knowledgeStore.assertPathPermission(person, found.document.space_id, found.document.rel_path, 'read')
+      liveRelPath = found.document.rel_path
+      liveMimeType = found.document.mime_type || 'application/octet-stream'
+      liveSizeBytes = Number(found.document.size_bytes)
     } else {
       const sub = await knowledgeStore.getSubmission(payload.targetId)
       if (sub === undefined) {
@@ -357,18 +363,21 @@ export function registerKnowledgeTicketRoutes(router: Router, app: AppContext, k
       if (!await knowledgeStore.canAccessSubmission(person, sub)) {
         throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
       }
+      liveRelPath = sub.rel_path
+      liveMimeType = sub.mime_type || 'application/octet-stream'
+      liveSizeBytes = Number(sub.size_bytes)
     }
 
-    ctx.res.setHeader('x-kb-rel-path', encodeURIComponent(payload.relPath))
-    ctx.res.setHeader('x-kb-size-bytes', String(payload.sizeBytes))
-    ctx.res.setHeader('x-kb-mime-type', payload.mimeType)
+    ctx.res.setHeader('x-kb-rel-path', encodeURIComponent(liveRelPath))
+    ctx.res.setHeader('x-kb-size-bytes', String(liveSizeBytes))
+    ctx.res.setHeader('x-kb-mime-type', liveMimeType)
     if (payload.mode === 'preview') {
-      await serveDocumentPreview(ctx, payload.sha256, payload.relPath)
+      await serveDocumentPreview(ctx, payload.sha256, liveRelPath)
       return
     }
-    const fileName = payload.relPath.split('/').at(-1) ?? 'download'
+    const fileName = liveRelPath.split('/').at(-1) ?? 'download'
     await knowledgeStore.streamBlob(ctx.req, ctx.res, payload.sha256, {
-      contentType: payload.mimeType,
+      contentType: liveMimeType,
       contentDisposition: formatRfc5987Attachment(fileName),
       frameOptions: 'DENY',
       csp: "default-src 'none'; sandbox",

@@ -259,7 +259,14 @@ export function registerKnowledgeUploadRoutes(
           return
         }
         try {
-          await knowledgeStore.precheckSubmission(person, session.spaceId, session.relPath)
+          if (session.replayed) {
+            const access = await knowledgeStore.assertPathPermission(person, session.spaceId, session.relPath, 'read')
+            if (!access.allowContributions) {
+              throw new HttpError(403, 'kb_contributions_disabled', 'contributions are disabled for this space')
+            }
+          } else {
+            await knowledgeStore.precheckSubmission(person, session.spaceId, session.relPath)
+          }
         } catch (error) {
           if (error instanceof HttpError && error.status === 403) {
             await store.audit({

@@ -258,24 +258,22 @@ export function createKnowledgeChunkedUploadOps(
         if (input.person === undefined) {
           throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
         }
-        const [userStats, tenantStats, activeUserSubRow, activeTenantSubRow] = await Promise.all([
-          conn.get<{ cnt: number; total: number }>(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
-            [tenantId, input.person.id],
-          ),
-          conn.get<{ cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
-            [tenantId],
-          ),
-          conn.get<{ cnt: number; total: number }>(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
-            [tenantId, input.person.id, now],
-          ),
-          conn.get<{ cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $2",
-            [tenantId, now],
-          ),
-        ])
+        const userStats = await conn.get<{ cnt: number; total: number }>(
+          "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
+          [tenantId, input.person.id],
+        )
+        const tenantStats = await conn.get<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
+          [tenantId],
+        )
+        const activeUserSubRow = await conn.get<{ cnt: number; total: number }>(
+          "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
+          [tenantId, input.person.id, now],
+        )
+        const activeTenantSubRow = await conn.get<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $2",
+          [tenantId, now],
+        )
         const maxPendingUserBytes = effectiveSubmissionUserPendingBytesMax(limits.maxFileBytes)
         const userCount = Number(userStats?.cnt ?? 0) + Number(activeUserSubRow?.cnt ?? 0) + (reserveState.inFlightUserSubmissionCount.get(input.person.id) ?? 0)
         const userBytes = Number(userStats?.total ?? 0)
@@ -292,20 +290,18 @@ export function createKnowledgeChunkedUploadOps(
           throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for user')
         }
       } else if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
-        const [usage, existing, activeSpaceRow] = await Promise.all([
-          conn.get<{ total: number }>(
-            'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
-            [tenantId, input.spaceId],
-          ),
-          conn.get<{ size_bytes: number }>(
-            "SELECT size_bytes FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active'",
-            [tenantId, input.spaceId, normalized.relPathLower],
-          ),
-          conn.get<{ total: number }>(
-            "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND space_id = $2 AND target_kind = 'document' AND status IN ('uploading', 'completing') AND expires_at > $3",
-            [tenantId, input.spaceId, now],
-          ),
-        ])
+        const usage = await conn.get<{ total: number }>(
+          'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+          [tenantId, input.spaceId],
+        )
+        const existing = await conn.get<{ size_bytes: number }>(
+          "SELECT size_bytes FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active'",
+          [tenantId, input.spaceId, normalized.relPathLower],
+        )
+        const activeSpaceRow = await conn.get<{ total: number }>(
+          "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND space_id = $2 AND target_kind = 'document' AND status IN ('uploading', 'completing') AND expires_at > $3",
+          [tenantId, input.spaceId, now],
+        )
         const inFlightSpaceBytes = Number(activeSpaceRow?.total ?? 0) + (reserveState.inFlightSpaceBytes.get(input.spaceId) ?? 0)
         const projected = Math.max(0, Number(usage?.total ?? 0) - Number(existing?.size_bytes ?? 0)) + inFlightSpaceBytes + input.totalBytes
         if (projected > Number(space.quota_bytes)) {
@@ -385,17 +381,18 @@ export function createKnowledgeChunkedUploadOps(
           }
           await lockQuota(tx, tenantId)
           await checkSpaceOrSubmissionQuota(tx)
-          const [physicalRow, activeTenantRow, activeCountRow] = await Promise.all([
-            tx.get<{ used: number }>('SELECT COALESCE(SUM(size_bytes), 0) AS used FROM kb_blobs WHERE tenant_id = $1', [tenantId]),
-            tx.get<{ total: number }>(
-              "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND status IN ('uploading', 'completing') AND expires_at > $2",
-              [tenantId, now],
-            ),
-            tx.get<{ cnt: number }>(
-              "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND actor_type = $3 AND status IN ('uploading', 'completing') AND expires_at > $4",
-              [tenantId, input.actor.userId, input.actor.actorType, now],
-            ),
-          ])
+          const physicalRow = await tx.get<{ used: number }>(
+            'SELECT COALESCE(SUM(size_bytes), 0) AS used FROM kb_blobs WHERE tenant_id = $1',
+            [tenantId],
+          )
+          const activeTenantRow = await tx.get<{ total: number }>(
+            "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND status IN ('uploading', 'completing') AND expires_at > $2",
+            [tenantId, now],
+          )
+          const activeCountRow = await tx.get<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND actor_type = $3 AND status IN ('uploading', 'completing') AND expires_at > $4",
+            [tenantId, input.actor.userId, input.actor.actorType, now],
+          )
           const activeTenantBytes = Number(activeTenantRow?.total ?? 0)
           if (Number(physicalRow?.used ?? 0) + activeTenantBytes + reserveState.inFlightTenantBytes + input.totalBytes > limits.quotaBytes) {
             throw new HttpError(413, 'kb_quota_exceeded', 'knowledge base storage quota exceeded')
@@ -549,11 +546,16 @@ export function createKnowledgeChunkedUploadOps(
     try {
       written = await streamReadableToFileCapped(req, tmpPartPath, expectedSize)
     } catch (error) {
-      const latest = await db.get<{ status: string }>(
-        'SELECT status FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2',
-        [tenantId, uploadId],
-      ).catch(() => undefined)
-      if (latest === undefined || latest.status === 'aborted' || latest.status === 'completed') {
+      let latest: { status: string } | null | undefined = undefined
+      try {
+        latest = (await db.get<{ status: string }>(
+          'SELECT status FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2',
+          [tenantId, uploadId],
+        )) ?? null
+      } catch (_statusLookupErr) {
+        // Preserve session directory on transient DB failure; retention cleans orphans.
+      }
+      if (latest === null || latest?.status === 'aborted' || latest?.status === 'completed') {
         await rm(dir, { recursive: true, force: true }).catch(() => undefined)
       }
       if (isStorageWriteError(error)) throw storageUnwritableError(error)
@@ -627,7 +629,7 @@ export function createKnowledgeChunkedUploadOps(
     uploadId: string,
     actor: ChunkedUploadActor,
     person?: User,
-    authorizeCommit?: (session: { spaceId: string; relPath: string; targetKind: 'document' | 'submission' }) => Promise<void>,
+    authorizeCommit?: (session: { spaceId: string; relPath: string; targetKind: 'document' | 'submission'; replayed: boolean }) => Promise<void>,
     declaredSha256?: string,
   ): Promise<ChunkedUploadCompleteResult> {
     assertValidUploadId(uploadId)
@@ -675,7 +677,7 @@ export function createKnowledgeChunkedUploadOps(
 
     if (claimOutcome.kind === 'idempotent') {
       if (authorizeCommit !== undefined) {
-        await authorizeCommit({ spaceId: claimOutcome.row.space_id, relPath: claimOutcome.row.rel_path, targetKind: claimOutcome.row.target_kind })
+        await authorizeCommit({ spaceId: claimOutcome.row.space_id, relPath: claimOutcome.row.rel_path, targetKind: claimOutcome.row.target_kind, replayed: true })
       }
       if (completeSha !== undefined) {
         const persistedSha = claimOutcome.result.targetKind === 'document'
@@ -704,7 +706,7 @@ export function createKnowledgeChunkedUploadOps(
 
     try {
       if (authorizeCommit !== undefined) {
-        await authorizeCommit({ spaceId: row.space_id, relPath: row.rel_path, targetKind: row.target_kind })
+        await authorizeCommit({ spaceId: row.space_id, relPath: row.rel_path, targetKind: row.target_kind, replayed: false })
       }
       for (let i = 0; i < totalParts; i += 1) {
         const partPath = join(dir, `part-${i}.bin`)
@@ -749,7 +751,7 @@ export function createKnowledgeChunkedUploadOps(
         }
         // Re-verify caller permission after potentially long part assembly before final DB commit.
         if (authorizeCommit !== undefined) {
-          await authorizeCommit({ spaceId: row.space_id, relPath: row.rel_path, targetKind: row.target_kind })
+          await authorizeCommit({ spaceId: row.space_id, relPath: row.rel_path, targetKind: row.target_kind, replayed: false })
         }
 
         const claimCompletingInTx = async (tx: Db, txNow: number): Promise<void> => {
