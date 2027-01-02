@@ -315,8 +315,20 @@ export function createKnowledgeChunkedUploadOps(
       ...(input.allowTenantCasInstant === true ? { allowTenantCasInstant: true } : {}),
       ...(input.person !== undefined ? { person: input.person } : {}),
     })) {
+      const instantReadCtx = input.allowTenantCasInstant !== true && input.person !== undefined
+        ? await perms.preloadBlobReadContext(input.person)
+        : undefined
       const verifyInstantBlobInTx = async (tx: Db, txNow: number, acquireQuotaLock: boolean): Promise<void> => {
         if (acquireQuotaLock) await lockQuota(tx, tenantId)
+        if (input.allowTenantCasInstant !== true && input.person !== undefined) {
+          const readable = await perms.canReadBlob(input.person, normalizedSha, undefined, {
+            queryDb: tx,
+            ...(instantReadCtx !== undefined ? instantReadCtx : {}),
+          })
+          if (!readable) {
+            throw new HttpError(403, 'kb_forbidden', 'read permission revoked before instant commit')
+          }
+        }
         const touched = await tx.run(
           'UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3 AND size_bytes = $4',
           [txNow, tenantId, normalizedSha, input.totalBytes],

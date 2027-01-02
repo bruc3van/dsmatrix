@@ -26,7 +26,7 @@ export function buildDesiredKnowledgeConfig(params: {
     includeDeliveryLimits,
   } = params
   const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
-  const autoSyncMaxFileBytes = Math.min(maxFileBytes, tenant.kb_auto_sync_max_file_bytes ?? config.knowledgeAutoSyncMaxFileBytes)
+  const autoSyncMaxFileBytes = tenant.kb_auto_sync_max_file_bytes ?? config.knowledgeAutoSyncMaxFileBytes
   const maxLocalBytes = Math.min(
     config.knowledgeClientMaxLocalBytes,
     Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes),

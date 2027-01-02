@@ -5,7 +5,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
@@ -136,12 +136,36 @@ export function createKnowledgeRemoteService(
     rpcSignal !== undefined ? AbortSignal.any([controller.signal, rpcSignal]) : controller.signal
   )
   const cleanupUploadDir = () => {
+    let rootInfo
     try {
-      if (!existsSync(uploadRoot)) return
-      for (const name of readdirSync(uploadRoot)) {
-        rmSync(join(uploadRoot, name), { force: true, recursive: true })
+      rootInfo = lstatSync(uploadRoot)
+    } catch (_missingUploadRoot) {
+      return
+    }
+    if (rootInfo.isSymbolicLink()) {
+      try {
+        unlinkSync(uploadRoot)
+      } catch (_unlinkErr) {
+        try {
+          rmdirSync(uploadRoot)
+        } catch (_rmdirErr) {
+          // Ignore symlink/junction cleanup errors during startup/shutdown.
+        }
       }
-    } catch {
+      return
+    }
+    if (!rootInfo.isDirectory()) return
+    try {
+      for (const name of readdirSync(uploadRoot)) {
+        const entryPath = join(uploadRoot, name)
+        const entryInfo = lstatSync(entryPath)
+        if (entryInfo.isSymbolicLink()) {
+          unlinkSync(entryPath)
+        } else {
+          rmSync(entryPath, { force: true, recursive: true })
+        }
+      }
+    } catch (_cleanupErr) {
       // Ignore cleanup failures during startup/shutdown.
     }
   }

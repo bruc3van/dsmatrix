@@ -102,6 +102,8 @@ export function registerAutomationAuditHardeningTests({ reqJson }) {
             (err) => err?.status === 409 && err?.code === 'artifact_blob_symlink_rejected',
             'putArtifactBlobFromBuffer must reject existing symlink at final blob path',
           )
+          const orphanRow = await db.get('SELECT sha256 FROM artifact_blobs WHERE tenant_id = $1 AND sha256 = $2', [tenantId, sha2])
+          assert.equal(orphanRow, undefined, 'failed physical blob placement must not leave an orphan artifact_blobs DB row')
         }
       }
     } finally {

@@ -92,7 +92,7 @@ export class KnowledgeSyncEngine implements SyncEngineHost {
     this.serverUrl = config.serverUrl.replace(/\/+$/, '')
     this.credentialName = config.credential
     this.maxFileBytes = config.maxFileBytes ?? 50 * 1024 * 1024
-    this.autoSyncMaxFileBytes = Math.min(this.maxFileBytes, config.autoSyncMaxFileBytes ?? this.maxFileBytes)
+    this.autoSyncMaxFileBytes = config.autoSyncMaxFileBytes ?? this.maxFileBytes
     this.maxLocalBytes = config.maxLocalBytes ?? 10 * 1024 * 1024 * 1024
     this.snapshot = {
       enabled: true,

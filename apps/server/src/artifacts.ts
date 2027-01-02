@@ -23,6 +23,24 @@ const DAY_MS = 86_400_000
 const DELETE_BATCH_SIZE = 500
 const DELETE_CHUNK_SIZE = 100
 
+// Per-storageKey mutex serializes physical blob placement/DB registration against retention unlink.
+const artifactBlobLocks = new Map<string, Promise<void>>()
+
+async function withArtifactBlobLock<T>(storageKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = artifactBlobLocks.get(storageKey) ?? Promise.resolve()
+  let release!: () => void
+  const next = new Promise<void>((resolveLock) => { release = resolveLock })
+  const tail = prev.then(() => next)
+  artifactBlobLocks.set(storageKey, tail)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (artifactBlobLocks.get(storageKey) === tail) artifactBlobLocks.delete(storageKey)
+  }
+}
+
 export interface StoredArtifactBlob {
   sha256: string
   sizeBytes: number
@@ -232,9 +250,10 @@ export async function putArtifactBlobFromBuffer(
   const tmpPath = join(artifactsDir, `.tmp-${randomToken(12)}`)
   try {
     await writeFile(tmpPath, data, { flag: 'wx', mode: 0o600 })
-    await assertShardDirFenced(artifactsDir, finalPath)
-    const deduplicated = await upsertArtifactBlobRow(db, tenantId, sha256, data.byteLength, storageKey, now)
-    await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, data.byteLength)
+    const deduplicated = await withArtifactBlobLock(storageKey, async () => {
+      await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, data.byteLength)
+      return upsertArtifactBlobRow(db, tenantId, sha256, data.byteLength, storageKey, now)
+    })
     return { sha256, sizeBytes: data.byteLength, storageKey, deduplicated }
   } finally {
     await unlinkIfExists(tmpPath).catch(() => undefined)
@@ -280,9 +299,10 @@ export async function putArtifactBlobFromStream(
     }
     const storageKey = blobStorageKey(sha256)
     const finalPath = resolveBlobPath(artifactsDir, storageKey)
-    await assertShardDirFenced(artifactsDir, finalPath)
-    const deduplicated = await upsertArtifactBlobRow(db, tenantId, sha256, totalBytes, storageKey, now)
-    await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, totalBytes)
+    const deduplicated = await withArtifactBlobLock(storageKey, async () => {
+      await placeTempBlobAtFinal(artifactsDir, tmpPath, finalPath, totalBytes)
+      return upsertArtifactBlobRow(db, tenantId, sha256, totalBytes, storageKey, now)
+    })
     return { sha256, sizeBytes: totalBytes, storageKey, deduplicated }
   } finally {
     await unlinkIfExists(tmpPath).catch(() => undefined)
@@ -502,42 +522,42 @@ export async function runAutomationRetention(
     )
     if (orphans.length === 0) break
     for (const orphan of orphans) {
-      const removed = await db.run(
-        `DELETE FROM artifact_blobs
-         WHERE tenant_id = $1 AND sha256 = $2 AND last_referenced_at < $3
-           AND NOT EXISTS (
-             SELECT 1 FROM task_run_artifacts a WHERE a.tenant_id = $1 AND a.sha256 = $2
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM run_input_attachments ria WHERE ria.tenant_id = $1 AND ria.sha256 = $2
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM approval_requests ar WHERE ar.tenant_id = $1 AND ar.screenshot_sha256 = $2
-           )`,
-        [tenantId, orphan.sha256, orphanCutoff],
-      )
-      if (removed === 1) {
-        const stillAnyTenant = await db.get<{ found: number }>(
-          'SELECT 1 AS found FROM artifact_blobs WHERE storage_key = $1 LIMIT 1',
-          [orphan.storage_key],
+      await withArtifactBlobLock(orphan.storage_key, async () => {
+        const removed = await db.run(
+          `DELETE FROM artifact_blobs
+           WHERE tenant_id = $1 AND sha256 = $2 AND last_referenced_at < $3
+             AND NOT EXISTS (
+               SELECT 1 FROM task_run_artifacts a WHERE a.tenant_id = $1 AND a.sha256 = $2
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM run_input_attachments ria WHERE ria.tenant_id = $1 AND ria.sha256 = $2
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM approval_requests ar WHERE ar.tenant_id = $1 AND ar.screenshot_sha256 = $2
+             )`,
+          [tenantId, orphan.sha256, orphanCutoff],
         )
-        if (stillAnyTenant === undefined) {
-          const orphanPath = resolveBlobPath(artifactsDir, orphan.storage_key)
-          await lstat(dirname(orphanPath))
-            .then(async (shardSt) => {
-              if (!shardSt.isSymbolicLink() && shardSt.isDirectory()) {
+        if (removed === 1) {
+          const stillAnyTenant = await db.get<{ found: number }>(
+            'SELECT 1 AS found FROM artifact_blobs WHERE storage_key = $1 LIMIT 1',
+            [orphan.storage_key],
+          )
+          if (stillAnyTenant === undefined) {
+            const orphanPath = resolveBlobPath(artifactsDir, orphan.storage_key)
+            await assertShardDirFenced(artifactsDir, orphanPath)
+              .then(async () => {
                 await unlinkIfExists(orphanPath)
-              }
-            })
-            .catch((err: unknown) => {
-              const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
-              if (code !== 'ENOENT') {
-                console.warn('[artifacts] failed to unlink orphan blob', orphan.storage_key, err)
-              }
-            })
+              })
+              .catch((err: unknown) => {
+                const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
+                if (code !== 'ENOENT') {
+                  console.warn('[artifacts] failed to unlink orphan blob', orphan.storage_key, err)
+                }
+              })
+          }
+          deletedBlobs += 1
         }
-        deletedBlobs += 1
-      }
+      })
     }
     if (orphans.length < DELETE_BATCH_SIZE) break
   }

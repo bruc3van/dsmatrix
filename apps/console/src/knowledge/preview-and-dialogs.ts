@@ -343,16 +343,6 @@ export function openQuotaDialog(quota: KbQuotaInfo, onSaved: () => void): void {
                   toast(t('自动同步单文件上限须在 1–500 MB 之间'), 'bad')
                   return
                 }
-                if (aVal > fVal) {
-                  toast(
-                    tf('超过单文件上限（当前 {actual}，上限 {limit}）', {
-                      actual: bytes(aVal * 1024 * 1024),
-                      limit: bytes(fVal * 1024 * 1024),
-                    }),
-                    'bad',
-                  )
-                  return
-                }
                 await api('PATCH', '/admin/api/kb/quota', {
                   quotaBytes: qVal * 1024 * 1024 * 1024,
                   maxFileBytes: fVal * 1024 * 1024,

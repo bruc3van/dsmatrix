@@ -155,7 +155,8 @@ export function registerKnowledgeUploadRoutes(
     const tags = parseOptionalTags(body['tags'], knowledgeStore.normalizeTags)
     const expectedVersion = parsePositiveIntOptional(body['expectedVersion'], 'invalid_expected_version')
     const expectedRevision = parsePositiveIntOptional(body['expectedRevision'], 'invalid_expected_revision')
-    const batchCommit = body['batchCommit'] === false ? false : true
+    // Client API has no deferred /commit endpoint; always bump kb_revision on completion.
+    const batchCommit = true
 
     const result = await knowledgeStore.initChunkedUpload({
       actor: { actorType: 'user', userId: person.id },
@@ -243,13 +244,18 @@ export function registerKnowledgeUploadRoutes(
       { actorType: 'user', userId: person.id },
       person,
       async (session) => {
+        const { person: latestPerson, runId: latestRunId } = await authenticateKnowledgeToken(ctx, false, { write: true })
+        assertNotRunKnowledgeToken(latestRunId)
+        if (latestPerson.id !== person.id) {
+          throw new HttpError(403, 'kb_forbidden', 'upload session belongs to another actor')
+        }
         if (session.targetKind === 'document') {
           try {
-            await knowledgeStore.assertPathPermission(person, session.spaceId, session.relPath, 'maintain')
+            await knowledgeStore.assertPathPermission(latestPerson, session.spaceId, session.relPath, 'maintain')
           } catch (error) {
             await store.audit({
               actorType: 'user',
-              actorId: person.id,
+              actorId: latestPerson.id,
               action: 'kb.access.denied',
               target: truncateAuditTarget(session.spaceId),
               detail: { reason: 'maintain_required' },
@@ -260,18 +266,18 @@ export function registerKnowledgeUploadRoutes(
         }
         try {
           if (session.replayed) {
-            const access = await knowledgeStore.assertPathPermission(person, session.spaceId, session.relPath, 'read')
+            const access = await knowledgeStore.assertPathPermission(latestPerson, session.spaceId, session.relPath, 'read')
             if (!access.allowContributions) {
               throw new HttpError(403, 'kb_contributions_disabled', 'contributions are disabled for this space')
             }
           } else {
-            await knowledgeStore.precheckSubmission(person, session.spaceId, session.relPath)
+            await knowledgeStore.precheckSubmission(latestPerson, session.spaceId, session.relPath)
           }
         } catch (error) {
           if (error instanceof HttpError && error.status === 403) {
             await store.audit({
               actorType: 'user',
-              actorId: person.id,
+              actorId: latestPerson.id,
               action: 'kb.access.denied',
               target: truncateAuditTarget(session.spaceId),
               detail: { reason: error.code },
@@ -417,7 +423,7 @@ export function registerKnowledgeUploadRoutes(
   })
 
   router.post('/admin/api/kb/uploads/:uploadId/complete', async (ctx: Context) => {
-    const { me, caps } = await requireConsoleSession(ctx)
+    const { me } = await requireConsoleSession(ctx)
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const uploadId = ctx.params['uploadId'] ?? ''
     const completeSha256 = await readOptionalCompleteSha256(ctx.req)
@@ -426,7 +432,8 @@ export function registerKnowledgeUploadRoutes(
       { actorType: 'admin', userId: me.id },
       undefined,
       async (session) => {
-        if (!canManageKbSpaceContent(me, caps, session.spaceId)) {
+        const { me: latestMe, caps: latestCaps } = await requireConsoleSession(ctx)
+        if (!canManageKbSpaceContent(latestMe, latestCaps, session.spaceId)) {
           throw new HttpError(403, 'kb_forbidden', 'manage permission required')
         }
       },

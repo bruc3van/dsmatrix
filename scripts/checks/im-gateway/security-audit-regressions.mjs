@@ -28,6 +28,10 @@ import {
   ingestInboundAttachments,
   listRunInputAttachments,
 } from '../../../apps/server/src/im/inbound-attachments.ts'
+import {
+  decodeTextAttachmentForDlp,
+  encodeTextAttachmentAfterDlp,
+} from '../../../apps/server/src/im/outbound-format.ts'
 import { findPendingInteractiveUserQuestionForRun } from '../../../apps/server/src/im/question-reply.ts'
 import {
   verifyDingTalkWebhook,
@@ -181,6 +185,44 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
     ], { zip64: true })
     const validRes = toInboundFileAttachment('ok_z64', validZip64Docx, 0, 'ok.docx')
     assert.equal(validRes.downloadError, undefined, `valid ZIP64 DOCX with external hyperlink must pass: ${validRes.downloadError}`)
+
+    // 1a. UTF-16LE [Content_Types].xml carrying macroEnabled must be decoded and rejected (fail-closed).
+    const utf16MacroCt = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('<Types><Override ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>', 'utf16le'),
+    ])
+    const utf16MacroDocx = buildCustomZip([
+      { name: '[Content_Types].xml', data: utf16MacroCt, method: 8 },
+      { name: 'word/document.xml', data: Buffer.from('<w:document/>', 'utf8'), method: 8 },
+    ])
+    assert.equal(
+      toInboundFileAttachment('utf16_macro', utf16MacroDocx, 0, 'utf16-macro.docx').downloadError,
+      'unsupported_file_format',
+      'UTF-16LE [Content_Types].xml macro bypass must be rejected',
+    )
+
+    // 1a2. Dot-segment ./[Content_Types].xml duplicate/bypass entry must be rejected.
+    const dotSegDocx = buildCustomZip([
+      ...baseEntries,
+      { name: './[Content_Types].xml', data: Buffer.from('<Types><Override ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>', 'utf8'), method: 8 },
+    ])
+    assert.equal(
+      toInboundFileAttachment('dot_seg', dotSegDocx, 0, 'dot-seg.docx').downloadError,
+      'unsupported_file_format',
+      'entry containing ./ segment must be rejected',
+    )
+
+    // 1a3. Non-metadata DEFLATE entry with spoofed small uncompSize must be rejected when actual inflated size disagrees.
+    const realDocPayload = Buffer.from('<w:document>' + 'x'.repeat(4096) + '</w:document>', 'utf8')
+    const spoofedUncompDocx = buildCustomZip([
+      { name: '[Content_Types].xml', data: Buffer.from('<Types/>', 'utf8'), method: 8 },
+      { name: 'word/document.xml', data: realDocPayload, method: 8, uncompSizeOverride: 32, lfhUncompSizeOverride: 32 },
+    ])
+    assert.equal(
+      toInboundFileAttachment('spoof_uncomp', spoofedUncompDocx, 0, 'spoof-uncomp.docx').downloadError,
+      'unsupported_file_format',
+      'DEFLATE entry whose actual inflated length disagrees with declared uncompSize must be rejected',
+    )
 
     // 1b. Valid GPBF bit-3 (0x0008) streaming DOCX with 16-byte signatured, 12-byte signatureless, and 24-byte ZIP64 Data Descriptors.
     const makeDd16 = (comp, uncomp) => {
@@ -529,7 +571,17 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
     )
     assert.equal(fsNonStringType.chatType, 'group', 'Feishu webhook non-string chat_type must fail-closed to group')
 
-    // 2. DingTalk webhook unknown non-empty conversationType fails closed to group.
+    const fsMissingType = verifyFeishuWebhook(
+      JSON.stringify({
+        token: 'verify-tok-1',
+        event: { message: { chat_id: 'oc_missing_1', content: JSON.stringify({ text: 'hello' }) } },
+      }),
+      {},
+      { verificationToken: 'verify-tok-1', apiBase: 'https://open.feishu.cn' },
+    )
+    assert.equal(fsMissingType.chatType, 'group', 'Feishu webhook missing chat_type must fail-closed to group')
+
+    // 2. DingTalk webhook unknown or missing conversationType fails closed to group.
     const dtTs = String(Date.now())
     const dtSig = createHmac('sha256', 'dt-sec-1').update(`${dtTs}\ndt-sec-1`).digest('base64')
     const dtTopic = verifyDingTalkWebhook(
@@ -538,6 +590,12 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
       { signSecret: 'dt-sec-1', apiBase: 'https://api.dingtalk.com' },
     )
     assert.equal(dtTopic.chatType, 'group', 'DingTalk webhook unknown conversationType must fail-closed to group')
+    const dtMissing = verifyDingTalkWebhook(
+      JSON.stringify({ conversationId: 'cid_missing', msgId: 'm_dt_missing', text: { content: 'hi' } }),
+      { timestamp: dtTs, sign: dtSig },
+      { signSecret: 'dt-sec-1', apiBase: 'https://api.dingtalk.com' },
+    )
+    assert.equal(dtMissing.chatType, 'group', 'DingTalk webhook missing conversationType must fail-closed to group')
 
     // 3. WeCom webhook rejects missing nonce or msg_signature.
     const wcTs = String(Math.floor(Date.now() / 1000))
@@ -942,6 +1000,119 @@ export function registerSecurityAuditRegressionsTests(sharedServerSecret) {
       assert.equal(wxRendered.includes('9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d'), false, 'Markdown-obfuscated secret must not reconstruct in WeChat')
       assert.equal(fsRendered.includes('9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d'), false, 'Markdown-obfuscated secret must not reconstruct in Feishu')
       assert.equal(wxRendered.includes('8f7e6d5c4b3a291807f6e5d4c3b2a190'), false, '<think>-split secret must not reconstruct')
+
+      // 5c. Outbound UTF-16LE/BE text attachment decoding, DLP redaction, and fail-closed rejection on NUL-contaminated UTF-8.
+      const utf16SecretRaw = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from('Secret: sk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d', 'utf16le'),
+      ])
+      const decodedUtf16 = decodeTextAttachmentForDlp(utf16SecretRaw)
+      assert.ok(decodedUtf16 !== undefined && decodedUtf16.encoding === 'utf16le')
+      assert.equal(decodedUtf16.text, 'Secret: sk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d')
+      const reEncodedUtf16 = encodeTextAttachmentAfterDlp('Secret: [REDACTED:api-key]', decodedUtf16.encoding)
+      assert.equal(reEncodedUtf16[0], 0xff)
+      assert.equal(reEncodedUtf16[1], 0xfe)
+      assert.equal(reEncodedUtf16.subarray(2).toString('utf16le'), 'Secret: [REDACTED:api-key]')
+      assert.equal(
+        decodeTextAttachmentForDlp(Buffer.from('Secret: sk-\x009a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d', 'utf8')),
+        undefined,
+        'UTF-8 text attachment containing NUL bytes must fail closed',
+      )
+      // End-to-end outbound attachment hydration: UTF-16LE .txt artifact must be redacted before delivery to IM gateway.
+      const utf16Blob = await putArtifactBlobFromBuffer(
+        db,
+        tenantId,
+        join(dir, 'artifacts'),
+        utf16SecretRaw,
+      )
+      const utf16ArtId = 'art_utf16_dlp_1'
+      const utf16ArtRecord = {
+        id: utf16ArtId,
+        tenant_id: tenantId,
+        run_id: termRun.id,
+        rel_path: 'report-utf16.txt',
+        mime_type: 'text/plain',
+        size_bytes: utf16SecretRaw.byteLength,
+        sha256: utf16Blob.sha256,
+        kb_space_id: null,
+        kb_document_id: null,
+        created_at: Date.now(),
+      }
+      const deliveredAttachments = []
+      const fakeGwServer = createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          if (req.url === '/gateway/deliver') {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            deliveredAttachments.push(payload)
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ outcome: 'delivered', externalMessageId: 'msg_utf16_ok' }))
+        })
+      })
+      await new Promise((r) => fakeGwServer.listen(0, '127.0.0.1', r))
+      try {
+        const gwPort = fakeGwServer.address().port
+        const prevGwUrl = process.env['DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS']
+        process.env['DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS'] = '127.0.0.1'
+        const { createImGatewayClient } = await import('@dsmatrix/im-gateway/client')
+        const gwClient = createImGatewayClient({
+          url: `http://127.0.0.1:${String(gwPort)}`,
+          token: sharedServerSecret,
+        })
+        const { createImOutbound } = await import('../../../apps/server/src/im/outbound.ts')
+        const { openArtifactStream } = await import('../../../apps/server/src/artifacts.ts')
+        const testOutbound = createImOutbound({
+          config: app.config,
+          store: app.store,
+          imStore: app.imStore,
+          automationStore: app.automationStore,
+          webhookSender: { send: async () => ({ delivered: true }) },
+          getGatewayClient: () => gwClient,
+          redactText: async (t) => t,
+          redactTextFull: async (t) => ({
+            ok: true,
+            timedOut: false,
+            text: t.replace(/sk-[a-zA-Z0-9]{16,}/g, '[REDACTED:api-key]'),
+          }),
+          resolveImPolicy: async () => ({ replyBodyMode: 'summary', allowAttachments: true, maxAttachmentBytes: 10 * 1024 * 1024 }),
+          isAdminRole: () => false,
+          formatErrorSummary: (e) => e,
+          getArtifactById: async (id) => (id === utf16ArtId ? utf16ArtRecord : undefined),
+          openArtifactBuffer: async (sha) => {
+            const opened = await openArtifactStream(db, tenantId, join(dir, 'artifacts'), sha)
+            if (opened === undefined) return undefined
+            const chunks = []
+            for await (const chunk of opened.stream) chunks.push(chunk)
+            return Buffer.concat(chunks)
+          },
+        })
+        await testOutbound.enqueueAndTryDeliver({
+          accountId: fsAcc.id,
+          provider: 'feishu',
+          externalChatId: 'oc_utf16_att',
+          tryImmediate: true,
+          envelope: {
+            kind: 'attachment',
+            artifactId: utf16ArtId,
+            fileName: 'report-utf16.txt',
+            mimeType: 'text/plain',
+            mediaKind: 'file',
+            sizeBytes: utf16SecretRaw.byteLength,
+          },
+        })
+        restoreEnvVar('DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS', prevGwUrl)
+      } finally {
+        await closeHttpServer(fakeGwServer)
+      }
+      assert.equal(deliveredAttachments.length, 1, 'UTF-16LE .txt attachment must be hydrated and delivered')
+      const deliveredBytes = Buffer.from(deliveredAttachments[0].envelope.dataBase64, 'base64')
+      assert.equal(deliveredBytes[0], 0xff)
+      assert.equal(deliveredBytes[1], 0xfe)
+      const deliveredUtf16Text = deliveredBytes.subarray(2).toString('utf16le')
+      assert.equal(deliveredUtf16Text.includes('sk-9a8b7c6d5e4f'), false, 'UTF-16LE secret in outbound attachment must be redacted')
+      assert.ok(deliveredUtf16Text.includes('[REDACTED:api-key]'), 'redacted placeholder must appear in re-encoded UTF-16LE payload')
 
       // 6. Fence balancing must not emit an empty ```lang\n``` or ~~~\n~~~ chunk when split falls before closing fence + trailing text.
       const tightCode = `\`\`\`python\n${'x'.repeat(70)}\n\`\`\`\nAfter code`

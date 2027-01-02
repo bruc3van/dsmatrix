@@ -530,6 +530,7 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
               return
             }
             if (!res.ok) {
+              connectedReported = false
               handlers.onStatus('error', `getupdates_http_${String(res.status)}`)
               await sleepAbortable(backoffMs, abortController.signal)
               backoffMs = Math.min(60_000, backoffMs * 2)
@@ -537,6 +538,7 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
             }
             const retCode = extractIlinkErrorCode(data)
             if (retCode !== 0) {
+              connectedReported = false
               handlers.onStatus('error', `getupdates_ret_${String(retCode)}`)
               await sleepAbortable(backoffMs, abortController.signal)
               backoffMs = Math.min(60_000, backoffMs * 2)
@@ -554,11 +556,20 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
               const msg = rawMsg as Record<string, unknown>
               const fromUserId = typeof msg['from_user_id'] === 'string' ? msg['from_user_id'].trim() : ''
               const contextToken = typeof msg['context_token'] === 'string' ? msg['context_token'].trim() : ''
-              const messageId = typeof msg['message_id'] === 'string' && msg['message_id'].trim() !== ''
-                ? msg['message_id'].trim()
-                : `wxm_${String(msg['seq'] ?? Date.now())}`
               const text = extractInboundText(msg)
               const mediaSpecs = extractWeixinInboundMedia(msg)
+              let messageId: string
+              if (typeof msg['message_id'] === 'string' && msg['message_id'].trim() !== '') {
+                messageId = msg['message_id'].trim()
+              } else if (msg['seq'] !== undefined && msg['seq'] !== null && String(msg['seq']).trim() !== '') {
+                messageId = `wxm_${String(msg['seq']).trim()}`
+              } else {
+                const deterministicDigest = createHash('sha256')
+                  .update(`${fromUserId}:${String(msg['create_time_ms'] ?? '')}:${text}:${String(mediaSpecs.length)}`, 'utf8')
+                  .digest('hex')
+                  .slice(0, 24)
+                messageId = `wxm_${deterministicDigest}`
+              }
               if (fromUserId === '' || (text === '' && mediaSpecs.length === 0)) continue
               if (boundIlinkUserId !== '' && fromUserId !== boundIlinkUserId) {
                 console.warn(`[weixin-ilink] ignoring inbound message from unexpected sender for account ${account.accountId}`)

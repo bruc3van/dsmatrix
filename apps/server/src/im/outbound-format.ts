@@ -179,3 +179,62 @@ export function buildApprovalOutboundEnvelope(input: {
     ...(hideShortCodeHints ? { hideShortCodeHints: true } : {}),
   }
 }
+
+export type TextAttachmentEncoding = 'utf8' | 'utf16le' | 'utf16be'
+
+function swapUtf16Bytes(buf: Buffer): Buffer {
+  const out = Buffer.allocUnsafe(buf.byteLength)
+  for (let i = 0; i < buf.byteLength; i += 2) {
+    out[i] = buf[i + 1] ?? 0
+    out[i + 1] = buf[i] ?? 0
+  }
+  return out
+}
+
+export function decodeTextAttachmentForDlp(
+  rawBuf: Buffer,
+): { readonly text: string; readonly encoding: TextAttachmentEncoding } | undefined {
+  try {
+    if (rawBuf.byteLength >= 2 && rawBuf.byteLength % 2 === 0 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe) {
+      return { text: new TextDecoder('utf-16le', { fatal: true }).decode(rawBuf.subarray(2)), encoding: 'utf16le' }
+    }
+    if (rawBuf.byteLength >= 2 && rawBuf.byteLength % 2 === 0 && rawBuf[0] === 0xfe && rawBuf[1] === 0xff) {
+      return { text: new TextDecoder('utf-16le', { fatal: true }).decode(swapUtf16Bytes(rawBuf.subarray(2))), encoding: 'utf16be' }
+    }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)
+    return text.includes('\0') ? undefined : { text, encoding: 'utf8' }
+  } catch (_badTextEncoding) {
+    // Reject undecodable or NUL-contaminated text payloads fail-closed before outbound delivery.
+    return undefined
+  }
+}
+
+export function encodeTextAttachmentAfterDlp(text: string, encoding: TextAttachmentEncoding): Buffer {
+  if (encoding === 'utf16le') return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])
+  if (encoding === 'utf16be') return Buffer.concat([Buffer.from([0xfe, 0xff]), swapUtf16Bytes(Buffer.from(text, 'utf16le'))])
+  return Buffer.from(text, 'utf8')
+}
+
+export function sniffImageMimeFromMagic(buf: Buffer): string | undefined {
+  if (buf.byteLength >= 8
+    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (buf.byteLength >= 6) {
+    const hdr = buf.subarray(0, 6).toString('ascii')
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') return 'image/gif'
+  }
+  if (buf.byteLength >= 12
+    && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp'
+  }
+  if (buf.byteLength >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp'
+  }
+  return undefined
+}

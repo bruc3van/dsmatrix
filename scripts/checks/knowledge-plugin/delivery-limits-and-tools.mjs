@@ -429,6 +429,13 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     fibers.push(hostFresh.fiber)
     const freshSnap = await hostFresh.service.syncNow()
     assert.equal(freshSnap.spaces.find(s => s.id === space.id)?.status, 'synced')
+    assert.equal(freshSnap.maxFileBytes, 100 * 1024)
+    assert.equal(freshSnap.limits?.autoSyncMaxFileBytes, 1024 * 1024, 'autoSyncMaxFileBytes must remain independent of tightened maxFileBytes')
+    assert.equal(
+      existsSync(join(freshKb, 'eng-docs', 'reports', 'large.txt')),
+      true,
+      'existing file below autoSyncMaxFileBytes must stay auto-synced when upload maxFileBytes is tightened',
+    )
     const matBig = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')
     assert.equal(existsSync(matBig.localPath), true)
     assert.equal(readFileSync(matBig.localPath).equals(largeBuf), true)
@@ -553,6 +560,8 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     )
 
     // 2. On-demand cache same-length corruption must be detected and replaced on re-materialize (and keep 0o444 on POSIX)
+    await adminCall('PATCH', '/admin/api/kb/quota', { autoSyncMaxFileBytes: 100 * 1024 })
+    await hostFresh.service.syncNow()
     const matBeforeTamper = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')
     if (process.platform !== 'win32') {
       assert.equal(statSync(matBeforeTamper.localPath).mode & 0o222, 0, 'materialized on-demand cache file must be read-only (0o444)')
@@ -647,6 +656,29 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     } finally {
       stalledServer.closeAllConnections?.()
       await new Promise(resolve => stalledServer.close(resolve))
+    }
+
+    // Verify .on-demand root replaced by a symlink is unlinked safely without touching target files.
+    const victimDir = join(phaseDir, 'ondemand-symlink-victim')
+    mkdirSync(victimDir, { recursive: true })
+    writeFileSync(join(victimDir, 'precious.txt'), 'do-not-delete')
+    const symKbDir = join(phaseDir, 'ondemand-symlink-root-kb')
+    mkdirSync(symKbDir, { recursive: true })
+    const symOnDemand = join(symKbDir, '.on-demand')
+    try {
+      symlinkSync(victimDir, symOnDemand, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (_symlinkUnsupported) {
+      // Skip when platform does not allow symlink creation.
+    }
+    if (existsSync(symOnDemand)) {
+      const { cleanupOnDemandCache } = await import('../../../packages/knowledge-plugin/src/host/cache-manager.ts')
+      cleanupOnDemandCache({
+        onDemandCacheDir: symOnDemand,
+        onDemandAccessTimes: new Map(),
+        pinnedOnDemandPaths: new Map(),
+      })
+      assert.equal(existsSync(symOnDemand), false, '.on-demand root symlink itself must be unlinked')
+      assert.equal(readFileSync(join(victimDir, 'precious.txt'), 'utf8'), 'do-not-delete', 'target directory behind .on-demand symlink must remain untouched')
     }
 
     console.log('✓ delivery-limits-and-tools phase passed')

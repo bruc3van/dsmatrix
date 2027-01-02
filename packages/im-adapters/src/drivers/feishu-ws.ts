@@ -488,7 +488,8 @@ function parseReceiveMessageEvent(
         return (idObj as Record<string, unknown>)['open_id'] === botOpenId
       })
     } else {
-      mentionedBot = mentions.length > 0 || /@_user_\d+/u.test(rawText)
+      // Fail-closed when botOpenId has not loaded yet so unrelated @mentions in groups never trigger the bot.
+      mentionedBot = false
     }
   }
 
@@ -1026,7 +1027,7 @@ export const feishuWsDriver: ImChannelDriver = {
         pongTimer = setTimeout(() => {
           if (stopped || ws !== sock) return
           sock.close(1001, 'pong_timeout')
-        }, Math.min(PONG_TIMEOUT_MS, pingIntervalMs))
+        }, Math.min(PONG_TIMEOUT_MS, Math.max(3_000, Math.floor(pingIntervalMs * 0.8))))
         pongTimer.unref?.()
         schedulePing(sock)
       }, pingIntervalMs)

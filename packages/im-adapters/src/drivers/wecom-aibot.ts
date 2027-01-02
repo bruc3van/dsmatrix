@@ -426,6 +426,7 @@ export const wecomAibotDriver: ImChannelDriver = {
                 earlyCloseReason = reason || 'connection_closed'
                 return
               }
+              connAbort.abort()
               clearHeartbeat()
               ws = undefined
               rejectAllPending('wecom_disconnected')

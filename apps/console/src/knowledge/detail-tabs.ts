@@ -344,18 +344,6 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
                   return
                 }
                 autoSyncMaxFileBytes = autoSyncMbVal * 1024 * 1024
-                if (quota !== undefined && autoSyncMaxFileBytes > quota.maxFileBytes) {
-                  setFieldError(
-                    autoSyncMbInput,
-                    autoSyncError,
-                    tf('超过单文件上限（当前 {actual}，上限 {limit}）', {
-                      actual: bytes(autoSyncMaxFileBytes),
-                      limit: bytes(quota.maxFileBytes),
-                    }),
-                  )
-                  autoSyncMbInput.focus()
-                  return
-                }
               }
             }
             await api('PATCH', '/admin/api/kb/spaces/' + encodeURIComponent(space.id), {
@@ -404,7 +392,7 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
       oninput: () => { setFieldError(retentionDaysInput, retentionError, ''); checkSettingsDirty() },
     })
     const globalAutoSyncBytes = quota !== undefined ? (quota.autoSyncMaxFileBytes ?? quota.maxFileBytes) : undefined
-    const autoSyncMaxMb = quota !== undefined ? Math.min(500, Math.max(1, Math.floor(quota.maxFileBytes / (1024 ** 2)))) : 500
+    const autoSyncMaxMb = 500
     const autoSyncPlaceholder = globalAutoSyncBytes !== undefined
       ? `${t('留空继承全局设置')} · ${tf('默认 {n}', { n: bytes(globalAutoSyncBytes) })}`
       : t('留空继承全局设置')

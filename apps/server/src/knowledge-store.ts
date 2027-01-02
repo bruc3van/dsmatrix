@@ -149,7 +149,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       return {
         quotaBytes: tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes,
         maxFileBytes,
-        autoSyncMaxFileBytes: Math.min(maxFileBytes, rawAutoSync),
+        autoSyncMaxFileBytes: rawAutoSync,
       }
     },
     withReserveLock,

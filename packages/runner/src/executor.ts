@@ -15,6 +15,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -109,8 +110,20 @@ function makeWritableBestEffort(targetPath: string, isDir: boolean): void {
   }
 }
 
+function unlinkSymlinkOrJunction(linkPath: string): void {
+  try {
+    unlinkSync(linkPath)
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : ''
+    if (code === 'EPERM' || code === 'EISDIR' || code === 'ERR_FS_EISDIR') {
+      rmdirSync(linkPath)
+      return
+    }
+    throw err
+  }
+}
+
 export function cleanupRunDirectory(runDir: string): void {
-  if (!existsSync(runDir)) return
   const removeRecursive = (current: string): void => {
     let st
     try {
@@ -120,7 +133,7 @@ export function cleanupRunDirectory(runDir: string): void {
       return
     }
     if (st.isSymbolicLink()) {
-      unlinkSync(current)
+      unlinkSymlinkOrJunction(current)
       return
     }
     if (!st.isDirectory()) {
@@ -132,7 +145,11 @@ export function cleanupRunDirectory(runDir: string): void {
     for (const name of readdirSync(current)) {
       removeRecursive(join(current, name))
     }
-    rmSync(current, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    try {
+      rmdirSync(current)
+    } catch (_rmdirErr) {
+      rmSync(current, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
   }
   try {
     removeRecursive(runDir)

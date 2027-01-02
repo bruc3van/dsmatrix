@@ -487,12 +487,14 @@ export class AccountReconciler {
         maxAccounts: this.opts.maxAccounts,
         runningRevisions,
       }),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.any([AbortSignal.timeout(10_000), this.closeAbort.signal]),
     })
+    if (this.closed) return
     if (!res.ok) {
       throw new Error(`reconcile_http_${String(res.status)}`)
     }
     const payload = await res.json() as Partial<ReconcileResponse>
+    if (this.closed) return
     const stopIds = Array.isArray(payload.stopAccountIds) ? payload.stopAccountIds : []
     const startAccounts = Array.isArray(payload.startAccounts) ? payload.startAccounts : []
     const leaseTtlMs = typeof payload.leaseTtlMs === 'number' && Number.isFinite(payload.leaseTtlMs) && payload.leaseTtlMs > 0

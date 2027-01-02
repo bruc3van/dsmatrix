@@ -27,6 +27,26 @@ import {
 } from './tickets.ts'
 import type { WebProxyWorkspaceOps } from './workspace-ops.ts'
 
+export function sanitizeVncUpgradeResponseHead(rawHead: string): string {
+  const lines = rawHead.split('\r\n')
+  if (lines.length <= 1) return rawHead
+  const kept: string[] = [lines[0] ?? '']
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    const colon = line.indexOf(':')
+    if (colon <= 0) {
+      kept.push(line)
+      continue
+    }
+    const name = line.slice(0, colon).trim().toLowerCase()
+    if (name === 'set-cookie' || name === 'set-cookie2' || name.startsWith('x-dsmatrix-')) {
+      continue
+    }
+    kept.push(line)
+  }
+  return kept.join('\r\n')
+}
+
 export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspaceOps) {
   const { config, store, auth, workspaceStore } = deps
   const {
@@ -666,12 +686,13 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
         handshakeDone = true
         clearTimeout(handshakeTimer)
         const rawHead = headBuf.subarray(0, sepIdx).toString('latin1')
+        const safeHead = sanitizeVncUpgradeResponseHead(rawHead)
         const remainder = headBuf.subarray(sepIdx + 4)
         const statusLine = rawHead.split('\r\n')[0] ?? ''
         if (!/^HTTP\/1\.1\s+101(?:\s|$)/iu.test(statusLine)) {
           activeTunnels.delete(tunnel)
           clearTimeout(expireTimer)
-          clientSocket.write(rawHead + '\r\n\r\n')
+          clientSocket.write(safeHead + '\r\n\r\n')
           if (remainder.byteLength > 0) clientSocket.write(remainder)
           clientSocket.end()
           upstreamSocket.destroy()
@@ -690,7 +711,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
             target: approval.id,
             detail: { workspaceId: workspace.id, deviceId: targetDeviceId, runId: approval.run_id ?? '', readOnly: !canDecide },
           }).catch(() => undefined)
-          clientSocket.write(rawHead + '\r\n\r\n')
+          clientSocket.write(safeHead + '\r\n\r\n')
           if (remainder.byteLength > 0) clientSocket.write(remainder)
           const touchGui = (): void => {
             void workspaceStore.touchGuiActivity(workspace.id).catch(() => undefined)

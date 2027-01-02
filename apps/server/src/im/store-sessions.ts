@@ -227,13 +227,15 @@ export function createImSessionsOps(db: Db, tenantId: string) {
   }
 
   async function clearSessionQueue(sessionId: string): Promise<number> {
-    await db.run(
-      `DELETE FROM run_input_attachments
-       WHERE tenant_id = $1 AND run_id IS NULL
-         AND queue_item_id IN (SELECT id FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2)`,
-      [tenantId, sessionId],
-    )
-    return db.run('DELETE FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2', [tenantId, sessionId])
+    return retryTransaction(db, async (tx) => {
+      await tx.run(
+        `DELETE FROM run_input_attachments
+         WHERE tenant_id = $1 AND run_id IS NULL
+           AND queue_item_id IN (SELECT id FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2)`,
+        [tenantId, sessionId],
+      )
+      return tx.run('DELETE FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2', [tenantId, sessionId])
+    })
   }
 
   async function clearSessionQueuesForAccount(accountId: string): Promise<number> {

@@ -442,7 +442,7 @@ export function verifyFeishuWebhook(
   const rawChatType = typeof msg['chat_type'] === 'string'
     ? msg['chat_type'].trim().toLowerCase()
     : (hasChatType ? '__invalid__' : '')
-  const chatType: 'p2p' | 'group' = rawChatType === '' || rawChatType === 'p2p' ? 'p2p' : 'group'
+  const chatType: 'p2p' | 'group' = rawChatType === 'p2p' ? 'p2p' : 'group'
   const messageId = typeof msg['message_id'] === 'string' && msg['message_id'].trim() !== ''
     ? msg['message_id'].trim()
     : null
@@ -516,7 +516,7 @@ export function verifyDingTalkWebhook(
   const sigFingerprint = createHash('sha256').update(`${tsRaw}:${signRaw}:${rawBody}`, 'utf8').digest('hex').slice(0, 16)
   const dedupKey = messageId !== null ? `dt:${messageId}` : `dt_sig:${sigFingerprint}`
   const convType = String(payload['conversationType'] ?? '').trim().toLowerCase()
-  const chatType: 'p2p' | 'group' = convType === '' || convType === '1' || convType === 'p2p' || convType === 'single' ? 'p2p' : 'group'
+  const chatType: 'p2p' | 'group' = convType === '1' || convType === 'p2p' || convType === 'single' ? 'p2p' : 'group'
   return {
     provider: 'dingtalk',
     externalChatId: chatId,

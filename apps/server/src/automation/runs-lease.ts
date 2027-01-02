@@ -728,19 +728,20 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
       `SELECT * FROM task_runs WHERE tenant_id = $1 AND user_id IN (${placeholders.replace(/\$(\d+)/g, (_, n: string) => '$' + String(Number(n) - 1))}) AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
       [tenantId, ...affectedUserIds],
     )
+    let revokedRuns = 0
     for (const run of activeRuns) {
-      await revokeRunCredentials(run.id, run.gateway_key_sealed)
       const offboardUpdated = await db.run(
         "UPDATE task_runs SET status = 'cancelled', cancelled = 1, error_summary = 'owner_offboarded', finished_at = $1, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $2 AND id = $3 AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
         [now, tenantId, run.id],
       )
+      if (offboardUpdated !== 1) continue
+      revokedRuns += 1
+      await revokeRunCredentials(run.id)
       if (approvalStore !== undefined) {
         await approvalStore.cancelPendingApprovalsForRun(run.id, 'owner_offboarded', now)
       }
-      if (offboardUpdated === 1) {
-        if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
-        emitRunTerminal(await getRun(run.id))
-      }
+      if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
+      emitRunTerminal(await getRun(run.id))
     }
     const reassignedIds = approvalStore !== undefined
       ? await approvalStore.reassignApprovalsForOffboard(ownerUserId)
@@ -753,7 +754,7 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
         detail: { reassignedCount: reassignedIds.length, approvalIds: reassignedIds.slice(0, 20).join(',') },
       })
     }
-    if (pausedServiceAccounts.length > 0 || pausedJobs > 0 || activeRuns.length > 0 || reassignedIds.length > 0) {
+    if (pausedServiceAccounts.length > 0 || pausedJobs > 0 || revokedRuns > 0 || reassignedIds.length > 0) {
       await store.audit({
         actorType: 'system',
         action: 'automation.owner_offboarded',
@@ -761,12 +762,12 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
         detail: {
           pausedServiceAccounts: pausedServiceAccounts.length,
           pausedJobs,
-          revokedRuns: activeRuns.length,
+          revokedRuns,
           reassignedApprovals: reassignedIds.length,
         },
       })
     }
-    return { pausedServiceAccounts, pausedJobs, revokedRuns: activeRuns.length, reassignedApprovals: reassignedIds.length }
+    return { pausedServiceAccounts, pausedJobs, revokedRuns, reassignedApprovals: reassignedIds.length }
   }
 
   async function listRunsForOwnedServiceAccounts(

@@ -322,6 +322,8 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
     const expectedRevision = parseExpectedRevisionHeader(ctx)
     const staged = await knowledgeStore.stageStreamToTemp(ctx.req, { spaceId, relPath })
     try {
+      const { person: latestPerson } = await authenticateKnowledgeToken(ctx, false, { write: true })
+      await knowledgeStore.assertPathPermission(latestPerson, spaceId, relPath, 'maintain')
       const { document, created } = await knowledgeStore.saveUploadedDocument({
         spaceId,
         relPath,
@@ -332,7 +334,7 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         staged,
-        actorId: person.id,
+        actorId: latestPerson.id,
         bumpRevision: true,
       })
       await store.audit({
@@ -465,8 +467,10 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
       submissionUserId: person.id,
     })
     try {
+      const { person: latestPerson } = await authenticateKnowledgeToken(ctx, false, { write: true })
+      await knowledgeStore.precheckSubmission(latestPerson, spaceId, relPath)
       const created = await knowledgeStore.createSubmission({
-        person,
+        person: latestPerson,
         spaceId,
         relPath,
         ...(title !== undefined ? { title } : {}),

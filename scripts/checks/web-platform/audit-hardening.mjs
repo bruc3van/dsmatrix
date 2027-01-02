@@ -841,6 +841,22 @@ export function registerWebPlatformAuditHardeningTests() {
       const afterAdminSleep = await app.webWorkspaceStore.getWorkspace(ws.id)
       assert.equal(afterAdminSleep?.status, 'sleeping')
       assert.equal(afterAdminSleep?.pending_workspace_kind, null)
+
+      // 8. VNC upgrade response head sanitizer must strip upstream Set-Cookie and internal x-dsmatrix-* headers.
+      const { sanitizeVncUpgradeResponseHead } = await import('../../../apps/server/src/web-proxy/upgrade-handlers.ts')
+      const rawVncHead = [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=',
+        'Set-Cookie: dsmatrix_console=spoofed; Path=/; HttpOnly',
+        'set-cookie2: sid=evil',
+        'X-DSMatrix-Internal: 1',
+      ].join('\r\n')
+      const cleanVncHead = sanitizeVncUpgradeResponseHead(rawVncHead)
+      assert.ok(cleanVncHead.includes('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo='))
+      assert.equal(/set-cookie/iu.test(cleanVncHead), false, 'VNC upgrade response must strip Set-Cookie headers')
+      assert.equal(/x-dsmatrix-/iu.test(cleanVncHead), false, 'VNC upgrade response must strip x-dsmatrix-* headers')
     } finally {
       await svcVncBridge?.close().catch(() => undefined)
       await vncBridge?.close().catch(() => undefined)

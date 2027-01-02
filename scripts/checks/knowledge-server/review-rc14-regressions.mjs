@@ -539,6 +539,68 @@ export async function runReviewRc14KnowledgeRegressions() {
     assert.equal(decodeURIComponent(renRedeem.headers.get('x-kb-rel-path') ?? ''), 'docs/renamed.md')
     assert.equal(renRedeem.headers.get('x-kb-mime-type'), 'text/markdown')
 
+    // 10. Client chunked upload with batchCommit: false still advances kb_revision, and disabling user before /complete rejects with 403/401.
+    const revBeforeClientBatch = Number((await app.store.tenant()).kb_revision ?? 0)
+    await kb.replacePermissions(renameSpace.id, [
+      { targetType: 'user', targetId: admin.id, permission: 'manage' },
+      { targetType: 'user', targetId: tenthMember.id, permission: 'maintain' },
+    ], admin.id)
+    const bcPayload = Buffer.from('client batchCommit false must still bump revision')
+    const bcInitRes = await fetch(base + API.knowledgeUploads, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetKind: 'document',
+        spaceId: renameSpace.id,
+        relPath: 'docs/bc-check.txt',
+        totalBytes: bcPayload.length,
+        batchCommit: false,
+      }),
+    })
+    assert.equal(bcInitRes.status, 201)
+    const bcInit = await bcInitRes.json()
+    assert.equal((await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(bcInit.uploadId)}/parts/0`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/octet-stream' },
+      body: bcPayload,
+    })).status, 200)
+    assert.equal((await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(bcInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })).status, 201)
+    const revAfterClientBatch = Number((await app.store.tenant()).kb_revision ?? 0)
+    assert.ok(revAfterClientBatch > revBeforeClientBatch, 'client upload passing batchCommit:false must still bump kb_revision')
+
+    const disablePayload = Buffer.from('blocked when user disabled before complete')
+    const disableInitRes = await fetch(base + API.knowledgeUploads, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetKind: 'document',
+        spaceId: renameSpace.id,
+        relPath: 'docs/after-disable.txt',
+        totalBytes: disablePayload.length,
+      }),
+    })
+    assert.equal(disableInitRes.status, 201)
+    const disableInit = await disableInitRes.json()
+    assert.equal((await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(disableInit.uploadId)}/parts/0`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/octet-stream' },
+      body: disablePayload,
+    })).status, 200)
+    await app.store.updateUser(tenthMember.id, { status: 'disabled' })
+    const disableCompleteRes = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(disableInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tenthKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.ok(
+      disableCompleteRes.status === 401 || disableCompleteRes.status === 403,
+      `disabled user completing chunked upload must be rejected (got ${String(disableCompleteRes.status)})`,
+    )
+
     console.log('✓ Domain 3 knowledge-server security, ticket, quota, and concurrency regressions verified')
   } finally {
     await app?.close().catch(() => undefined)

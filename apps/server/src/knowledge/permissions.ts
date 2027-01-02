@@ -3,7 +3,7 @@ import type {
   KnowledgeSpaceSummary,
   ManagedKnowledgeSpace,
 } from '@dsmatrix/protocol'
-import type { Param } from '../db.ts'
+import type { Db, Param } from '../db.ts'
 import { HttpError } from '../http.ts'
 import type { User } from '../store.ts'
 import type { KnowledgeCoreHelpers } from './core-helpers.ts'
@@ -461,9 +461,37 @@ export function createKnowledgePermissionOps(base: KnowledgeBaseContext, core: K
     return out
   }
 
-  async function canReadBlob(person: User, digest: string, allowedSpaceIds?: ReadonlySet<string>): Promise<boolean> {
+  async function preloadBlobReadContext(person: User): Promise<{
+    readonly deptChain: readonly string[]
+    readonly profileRefs: ReadonlyMap<string, string[]>
+  }> {
+    const [deptChain, profileRefs] = await Promise.all([
+      store.departmentChain(person.department_id),
+      profileKnowledgeForUser(person),
+    ])
+    return { deptChain, profileRefs }
+  }
+
+  async function canReadBlob(
+    person: User,
+    digest: string,
+    allowedSpaceIds?: ReadonlySet<string>,
+    options?: {
+      readonly queryDb?: Db
+      readonly deptChain?: readonly string[]
+      readonly profileRefs?: ReadonlyMap<string, string[]>
+    },
+  ): Promise<boolean> {
     if (!SHA256_RE.test(digest) || person.status !== 'active' || person.role === 'secadmin') return false
-    const docSpaces = await db.all<{ space_id: string; rel_path_lower: string; space_type: string | null }>(
+    const q = options?.queryDb ?? db
+    if (options?.queryDb !== undefined) {
+      const userRow = await q.get<{ status: string }>(
+        'SELECT status FROM users WHERE tenant_id = $1 AND id = $2',
+        [tenantId, person.id],
+      )
+      if (userRow?.status !== 'active') return false
+    }
+    const docSpaces = await q.all<{ space_id: string; rel_path_lower: string; space_type: string | null }>(
       `SELECT DISTINCT d.space_id, d.rel_path_lower, s.space_type
        FROM kb_documents d
        JOIN kb_spaces s ON s.tenant_id = d.tenant_id AND s.id = d.space_id
@@ -478,12 +506,12 @@ export function createKnowledgePermissionOps(base: KnowledgeBaseContext, core: K
     for (const row of scopedDocSpaces) spaceTypeById.set(row.space_id, row.space_type === 'project' ? 'project' : 'department')
     const candidateIds = [...spaceTypeById.keys()]
     const [perms, chain, profileRefs] = await Promise.all([
-      db.all<KbPermissionRow>(
+      q.all<KbPermissionRow>(
         `SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id IN (${candidateIds.map((_, index) => '$' + String(index + 2)).join(', ')})`,
         [tenantId, ...candidateIds],
       ),
-      store.departmentChain(person.department_id),
-      profileKnowledgeForUser(person),
+      options?.deptChain !== undefined ? Promise.resolve(options.deptChain) : store.departmentChain(person.department_id),
+      options?.profileRefs !== undefined ? Promise.resolve(options.profileRefs) : profileKnowledgeForUser(person),
     ])
     const deptSet = new Set(chain)
     const isService = person.account_kind === 'service'
@@ -525,6 +553,7 @@ export function createKnowledgePermissionOps(base: KnowledgeBaseContext, core: K
     requireSpaceAccess,
     assertPathPermission,
     assertFolderParentPermission,
+    preloadBlobReadContext,
     canReadBlob,
   }
 }

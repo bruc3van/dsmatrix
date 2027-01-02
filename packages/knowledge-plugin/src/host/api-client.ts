@@ -162,9 +162,7 @@ import { join } from 'node:path'
         ctx.maxFileBytes = nextMax
       }
       if (typeof nextAuto === 'number' && Number.isSafeInteger(nextAuto) && nextAuto >= 1024 && nextAuto <= 524_288_000) {
-        ctx.autoSyncMaxFileBytes = Math.min(ctx.maxFileBytes, nextAuto)
-      } else {
-        ctx.autoSyncMaxFileBytes = Math.min(ctx.maxFileBytes, ctx.autoSyncMaxFileBytes)
+        ctx.autoSyncMaxFileBytes = nextAuto
       }
       ctx.snapshot = {
         ...ctx.snapshot,

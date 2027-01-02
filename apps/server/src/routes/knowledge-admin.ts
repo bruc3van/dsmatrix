@@ -464,6 +464,10 @@ export function registerKnowledgeAdminRoutes(router: Router, app: AppContext, kb
     const bumpRevision = batchCommit !== '0'
     const staged = await knowledgeStore.stageStreamToTemp(ctx.req, { spaceId, relPath })
     try {
+      const { me: latestMe, caps: latestCaps } = await requireConsoleSession(ctx)
+      if (!canManageKbSpaceContent(latestMe, latestCaps, spaceId)) {
+        throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+      }
       const { document, created } = await knowledgeStore.saveUploadedDocument({
         spaceId,
         relPath,
@@ -474,7 +478,7 @@ export function registerKnowledgeAdminRoutes(router: Router, app: AppContext, kb
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         staged,
-        actorId: me.id,
+        actorId: latestMe.id,
         bumpRevision,
       })
       await store.audit({

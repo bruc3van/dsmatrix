@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -452,6 +452,41 @@ export function registerRunnerAuditHardeningTests() {
       assert.equal(materialized.length, 1)
       assert.equal(existsSync(join(workDir, '.im-attachments', 'run_stale_00')), false, 'oldest stale run dir must be pruned')
       assert.equal(existsSync(outsideSentinel), true, 'symlink target outside workspace must remain completely intact')
+
+      // Verify cleanupRunDirectory removes dangling symlinks and directory symlinks/junctions without touching target files.
+      const { cleanupRunDirectory } = await import('../../../packages/runner/src/executor.ts')
+      const runCleanDir = join(work, 'run-cleanup-dir')
+      mkdirSync(runCleanDir, { recursive: true })
+      const runVictimDir = join(work, 'run-cleanup-victim')
+      mkdirSync(runVictimDir, { recursive: true })
+      const runVictimFile = join(runVictimDir, 'keep.txt')
+      writeFileSync(runVictimFile, 'safe-target')
+      try {
+        symlinkSync(runVictimDir, join(runCleanDir, 'linked-dir'), process.platform === 'win32' ? 'junction' : 'dir')
+      } catch (_dirSymErr) {
+        // Skip symlink checks on platforms forbidding directory symlink/junction creation.
+      }
+      try {
+        symlinkSync(join(work, 'non-existent-target'), join(runCleanDir, 'dangling-link'))
+      } catch (_danglingSymErr) {
+        // Skip symlink checks on platforms forbidding symlink creation.
+      }
+      cleanupRunDirectory(runCleanDir)
+      assert.equal(existsSync(runCleanDir), false, 'cleanupRunDirectory must remove run directory including dangling/dir links')
+      assert.equal(readFileSync(runVictimFile, 'utf8'), 'safe-target', 'cleanupRunDirectory must never delete files inside symlink target')
+
+      // Verify cleanupRunDirectory also unlinks a runDir that is itself a dangling symlink.
+      const danglingRunRoot = join(work, 'dangling-run-root')
+      let createdDanglingRoot = true
+      try {
+        symlinkSync(join(work, 'missing-run-target'), danglingRunRoot)
+      } catch (_rootSymErr) {
+        createdDanglingRoot = false
+      }
+      if (createdDanglingRoot) {
+        cleanupRunDirectory(danglingRunRoot)
+        assert.throws(() => lstatSync(danglingRunRoot), /ENOENT/u, 'cleanupRunDirectory must remove dangling root symlink')
+      }
 
       const runnerKey = generateKeyPairSync('ed25519')
       const privPem = runnerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()

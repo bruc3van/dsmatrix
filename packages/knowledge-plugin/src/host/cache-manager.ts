@@ -1,7 +1,7 @@
 import type { KnowledgeSpaceState } from '../shared/types.ts'
 import { makeTreeWritable, makeWritableAndRemove, removeSymlinkOrJunction } from './fs-store.ts'
 import { type CachedOptionalManifest, isInsideDir, MANIFEST_MAX_BYTES, type ManifestDocumentEntry, type ManifestResponse, MAX_ON_DEMAND_CACHE_BYTES, MAX_ON_DEMAND_CACHE_FILES, MAX_REVIEW_CACHE_BYTES, MAX_REVIEW_CACHE_FILES, ON_DEMAND_MANIFEST_CACHE_TTL_MS, readJsonCapped, type SyncEngineHost } from './sync-types.ts'
-import { constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { constants, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, unlinkSync } from 'node:fs'
 import { lstat, open, opendir, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
@@ -27,9 +27,20 @@ import { join, resolve } from 'node:path'
   }
 
   export function cleanupReviewCache(ctx: SyncEngineHost): void {
+    let st
+    try {
+      st = lstatSync(ctx.reviewCacheDir)
+    } catch (_missingDir) {
+      // Directory already absent on start/dispose.
+      return
+    }
+    if (st.isSymbolicLink()) {
+      unlinkSyncOrRmdir(ctx.reviewCacheDir)
+      return
+    }
     try {
       rmSync(ctx.reviewCacheDir, { recursive: true, force: true })
-    } catch (_err) {
+    } catch (_cleanupErr) {
       // Best-effort cleanup of temporary review preview files on start/dispose.
     }
   }
@@ -37,7 +48,16 @@ import { join, resolve } from 'node:path'
   export function cleanupOnDemandCache(ctx: SyncEngineHost): void {
     ctx.onDemandAccessTimes.clear()
     ctx.pinnedOnDemandPaths.clear()
-    if (!existsSync(ctx.onDemandCacheDir)) return
+    let st
+    try {
+      st = lstatSync(ctx.onDemandCacheDir)
+    } catch (_missingDir) {
+      return
+    }
+    if (st.isSymbolicLink()) {
+      unlinkSyncOrRmdir(ctx.onDemandCacheDir)
+      return
+    }
     makeTreeWritable(ctx.onDemandCacheDir)
     try {
       rmSync(ctx.onDemandCacheDir, { recursive: true, force: true })
@@ -46,8 +66,26 @@ import { join, resolve } from 'node:path'
     }
   }
 
+  function unlinkSyncOrRmdir(linkPath: string): void {
+    try {
+      unlinkSync(linkPath)
+    } catch (_unlinkErr) {
+      try {
+        rmdirSync(linkPath)
+      } catch (_rmdirErr) {
+        // Ignore cleanup errors on already-removed or locked symlinks/junctions.
+      }
+    }
+  }
+
   export async function pruneOnDemandCache(ctx: SyncEngineHost, incomingBytes: number): Promise<void> {
-    if (!existsSync(ctx.onDemandCacheDir)) return
+    const rootInfo = await lstat(ctx.onDemandCacheDir).catch(() => undefined)
+    if (rootInfo === undefined) return
+    if (rootInfo.isSymbolicLink()) {
+      await removeSymlinkOrJunction(ctx.onDemandCacheDir).catch(() => undefined)
+      return
+    }
+    if (!rootInfo.isDirectory()) return
     const items: Array<{ fullPath: string; key: string; size: number; lastUsedMs: number }> = []
     const seenKeys = new Set<string>()
     let totalBytes = incomingBytes
@@ -97,7 +135,17 @@ import { join, resolve } from 'node:path'
   }
 
   export function pruneReviewCache(ctx: SyncEngineHost, incomingBytes: number): void {
-    if (!existsSync(ctx.reviewCacheDir)) return
+    let rootInfo
+    try {
+      rootInfo = lstatSync(ctx.reviewCacheDir)
+    } catch (_missingReviewDir) {
+      return
+    }
+    if (rootInfo.isSymbolicLink()) {
+      unlinkSyncOrRmdir(ctx.reviewCacheDir)
+      return
+    }
+    if (!rootInfo.isDirectory()) return
     let names: string[]
     try {
       names = readdirSync(ctx.reviewCacheDir)
@@ -144,6 +192,13 @@ import { join, resolve } from 'node:path'
     const safeSpaceDir = join(ctx.onDemandCacheDir, safeDirName)
     if (!isInsideDir(ctx.onDemandCacheDir, safeSpaceDir)) return
     const op = ctx.onDemandWriteChain.then(async () => {
+      const rootInfo = await lstat(ctx.onDemandCacheDir).catch(() => undefined)
+      if (rootInfo === undefined) return
+      if (rootInfo.isSymbolicLink()) {
+        await removeSymlinkOrJunction(ctx.onDemandCacheDir).catch(() => undefined)
+        return
+      }
+      if (!rootInfo.isDirectory()) return
       const info = await lstat(safeSpaceDir).catch(() => undefined)
       if (info === undefined) return
       if (info.isSymbolicLink()) {
@@ -158,9 +213,15 @@ import { join, resolve } from 'node:path'
   }
 
   export async function pruneRevokedOnDemandCaches(ctx: SyncEngineHost, authorizedIds: ReadonlySet<string>): Promise<void> {
-    if (!existsSync(ctx.onDemandCacheDir)) return
     const safeAuthorized = new Set([...authorizedIds].map(id => id.replace(/[^a-zA-Z0-9_-]/g, '_')))
     const op = ctx.onDemandWriteChain.then(async () => {
+      const rootInfo = await lstat(ctx.onDemandCacheDir).catch(() => undefined)
+      if (rootInfo === undefined) return
+      if (rootInfo.isSymbolicLink()) {
+        await removeSymlinkOrJunction(ctx.onDemandCacheDir).catch(() => undefined)
+        return
+      }
+      if (!rootInfo.isDirectory()) return
       const handle = await opendir(ctx.onDemandCacheDir).catch(() => undefined)
       if (handle === undefined) return
       for await (const entry of handle) {

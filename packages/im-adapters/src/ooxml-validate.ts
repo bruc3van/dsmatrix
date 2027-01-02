@@ -100,8 +100,10 @@ function isUnsafeArchiveEntryName(name: string): boolean {
   if (name === '' || hasControlChar(name)) return true
   if (name.startsWith('/') || name.startsWith('\\')) return true
   if (/^[A-Za-z]:/u.test(name)) return true
-  const segments = name.split(/[\\/]/u)
-  return segments.some((seg) => seg === '..')
+  const trimmed = name.endsWith('/') ? name.slice(0, -1) : name
+  if (trimmed === '') return true
+  const segments = trimmed.split(/[\\/]/u)
+  return segments.some((seg) => seg === '' || seg === '.' || seg === '..')
 }
 
 function isForbiddenMacroEntry(normalizedLowerName: string): boolean {
@@ -240,6 +242,46 @@ function isSafeRelsXml(xml: string): boolean {
   return checkedExternalRels === normalizedExternalCount && totalExternalAttrs >= normalizedExternalCount
 }
 
+const FATAL_UTF8_XML_DECODER = new TextDecoder('utf-8', { fatal: true })
+const FATAL_UTF16LE_XML_DECODER = new TextDecoder('utf-16le', { fatal: true })
+
+function decodeXmlBytesStrict(rawBytes: Buffer): string | undefined {
+  let text: string
+  try {
+    if (
+      rawBytes.byteLength >= 2
+      && rawBytes.byteLength % 2 === 0
+      && (
+        (rawBytes[0] === 0xff && rawBytes[1] === 0xfe)
+        || (rawBytes.byteLength >= 4 && rawBytes[0] === 0x3c && rawBytes[1] === 0x00)
+      )
+    ) {
+      text = FATAL_UTF16LE_XML_DECODER.decode(rawBytes)
+    } else if (
+      rawBytes.byteLength >= 2
+      && rawBytes.byteLength % 2 === 0
+      && (
+        (rawBytes[0] === 0xfe && rawBytes[1] === 0xff)
+        || (rawBytes.byteLength >= 4 && rawBytes[0] === 0x00 && rawBytes[1] === 0x3c)
+      )
+    ) {
+      const swapped = Buffer.allocUnsafe(rawBytes.byteLength)
+      for (let i = 0; i < rawBytes.byteLength; i += 2) {
+        swapped[i] = rawBytes[i + 1] ?? 0
+        swapped[i + 1] = rawBytes[i] ?? 0
+      }
+      text = FATAL_UTF16LE_XML_DECODER.decode(swapped)
+    } else {
+      text = FATAL_UTF8_XML_DECODER.decode(rawBytes)
+    }
+  } catch (_badXmlEncoding) {
+    // Reject undecodable or malformed metadata XML encoding fail-closed.
+    return undefined
+  }
+  if (text.includes('\0')) return undefined
+  return text.startsWith('\uFEFF') ? text.slice(1) : text
+}
+
 function extractMetadataEntryText(
   buf: Buffer,
   dataStart: number,
@@ -251,7 +293,7 @@ function extractMetadataEntryText(
   const raw = buf.subarray(dataStart, dataStart + compSize)
   if (method === 0) {
     if (compSize !== uncompSize) return undefined
-    return raw.toString('utf8')
+    return decodeXmlBytesStrict(raw)
   }
   if (method === 8) {
     let inflated: Buffer
@@ -262,7 +304,7 @@ function extractMetadataEntryText(
       return undefined
     }
     if (inflated.byteLength !== uncompSize) return undefined
-    return inflated.toString('utf8')
+    return decodeXmlBytesStrict(inflated)
   }
   return undefined
 }
@@ -374,6 +416,7 @@ export function isValidOoxmlBuffer(buf: Buffer, ext: OoxmlExtension): boolean {
     const lfhNameLen = buf.readUInt16LE(lfhOff + 26)
     const lfhExtraLen = buf.readUInt16LE(lfhOff + 28)
     if ((lfhFlags & 0x0001) !== 0 || lfhMethod !== method || lfhNameLen !== nameLen) return false
+    if (((flags ^ lfhFlags) & 0x0808) !== 0) return false
     const lfhDataStart = lfhOff + 30 + lfhNameLen + lfhExtraLen
     if (lfhDataStart > cdOffset || compSize > cdOffset - lfhDataStart) return false
     if ((lfhFlags & 0x0008) === 0) {
@@ -423,6 +466,17 @@ export function isValidOoxmlBuffer(buf: Buffer, ext: OoxmlExtension): boolean {
       if (totalMetadataBytes > MAX_TOTAL_METADATA_XML_BYTES) return false
       const xml = extractMetadataEntryText(buf, lfhDataStart, compSize, uncompSize, method)
       if (xml === undefined || !isSafeRelsXml(xml)) return false
+    } else if (method === 8) {
+      let inflatedEntry: Buffer
+      try {
+        inflatedEntry = inflateRawSync(buf.subarray(lfhDataStart, lfhDataStart + compSize), {
+          maxOutputLength: MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES,
+        })
+      } catch (_badEntryDeflate) {
+        // Reject corrupt or bomb deflate payloads whose actual output exceeds declared bounds.
+        return false
+      }
+      if (inflatedEntry.byteLength !== uncompSize) return false
     }
     if (normalizedLower === requiredEntry) hasRequiredEntry = true
 

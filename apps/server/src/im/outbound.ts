@@ -30,7 +30,13 @@ import type { AutomationStore, TaskRunRow } from '../automation-store.ts'
 import type { ServerConfig } from '../config.ts'
 import type { Role, Store, User } from '../store.ts'
 import { classifyUnrecoverableSessionResumeError } from './dispatch.ts'
-import { buildApprovalOutboundEnvelope, buildRunTerminalEnvelope } from './outbound-format.ts'
+import {
+  buildApprovalOutboundEnvelope,
+  buildRunTerminalEnvelope,
+  decodeTextAttachmentForDlp,
+  encodeTextAttachmentAfterDlp,
+  sniffImageMimeFromMagic,
+} from './outbound-format.ts'
 import { parseReplyHandle, type ImOutboundDeliveryRow, type ImStore } from './store.ts'
 import type { WebhookSender } from './webhooks.ts'
 
@@ -152,30 +158,6 @@ function isSensitiveAttachment(filePath: string): boolean {
   if (base.startsWith('.dsmatrix-managed') && base.endsWith('.json')) return true
   if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12') || base.endsWith('.pfx')) return true
   return false
-}
-
-function sniffImageMimeFromMagic(buf: Buffer): string | undefined {
-  if (buf.byteLength >= 8
-    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
-    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
-    return 'image/png'
-  }
-  if (buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return 'image/jpeg'
-  }
-  if (buf.byteLength >= 6) {
-    const hdr = buf.subarray(0, 6).toString('ascii')
-    if (hdr === 'GIF87a' || hdr === 'GIF89a') return 'image/gif'
-  }
-  if (buf.byteLength >= 12
-    && buf.subarray(0, 4).toString('ascii') === 'RIFF'
-    && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
-    return 'image/webp'
-  }
-  if (buf.byteLength >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
-    return 'image/bmp'
-  }
-  return undefined
 }
 
 function classifyFileNameForIm(relPath: string): {
@@ -474,18 +456,20 @@ export function createImOutbound(deps: ImOutboundDeps) {
       effectiveMime = sniffed
     }
     if (isTextDlpAttachment(classified.fileName, effectiveMime)) {
-      // Fail-closed when text attachments exceed DLP scan budget or time out.
+      // Fail-closed when text attachments exceed DLP scan budget, use undecodable encoding, or time out.
       if (rawBuf.byteLength > MAX_TEXT_DLP_ATTACHMENT_BYTES) {
         return { reason: 'attachment_dlp_scan_limit_exceeded' }
       }
-      const scan = await redactTextUnlimited(rawBuf.toString('utf8'), {
+      const decoded = decodeTextAttachmentForDlp(rawBuf)
+      if (decoded === undefined) return { reason: 'attachment_dlp_invalid_text_encoding' }
+      const scan = await redactTextUnlimited(decoded.text, {
         maxScanBytes: MAX_TEXT_DLP_ATTACHMENT_BYTES,
         maxScanMs: 250,
       })
       if (!scan.ok) {
         return { reason: scan.timedOut ? 'attachment_dlp_timeout' : 'attachment_dlp_scan_limit_exceeded' }
       }
-      rawBuf = Buffer.from(scan.text, 'utf8')
+      rawBuf = encodeTextAttachmentAfterDlp(scan.text, decoded.encoding)
       if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_IM_ATTACHMENT_BYTES) {
         return { reason: 'artifact_unavailable' }
       }
